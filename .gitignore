@@ -1,0 +1,23 @@
+# Local conversations, credentials and machine-specific configuration
+AgentDeckDispatch/
+data/
+docs/项目目标.md
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.sqlite
+*.sqlite-*
+state.json
+remote-access.json
+bridge-status.json
+*.log
+
+# Local archives, build output and working copies
+Agent Dashboard.zip
+work/
+dry-run-vpc/
+node_modules/
+__pycache__/
+*.pyc

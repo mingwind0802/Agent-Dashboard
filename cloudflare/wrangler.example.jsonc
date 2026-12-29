@@ -1,0 +1,14 @@
+{
+  "name": "agent-dashboard",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-12-29",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "vars": {
+    "PUBLIC_ORIGIN": "https://agent-dashboard.your-subdomain.workers.dev"
+  }
+  // 首次部署不要配置 VPC。确认 Access 保护所有流量后，
+  // 在上面的 } 后加逗号，去掉下一行的 // 并替换 VPC Service ID。
+  // "vpc_services": [{ "binding": "DASHBOARD", "service_id": "<VPC_SERVICE_ID>" }]
+}

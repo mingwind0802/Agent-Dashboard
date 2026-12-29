@@ -1,0 +1,54 @@
+{
+  "name": "agent-deck-coordinator",
+  "displayName": "Agent Dashboard",
+  "description": "将本机调度台的任务转交给已核验身份的 VS Code 远程 AI 终端。",
+  "publisher": "agent-deck-local",
+  "version": "0.4.2",
+  "private": true,
+  "files": [
+    "core.cjs",
+    "extension.cjs",
+    "transport.cjs",
+    "README.md"
+  ],
+  "engines": {
+    "vscode": "^1.94.0"
+  },
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./extension.cjs",
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentDeckCoordinator.status",
+        "category": "Agent Dashboard",
+        "title": "查看后台转交状态"
+      },
+      {
+        "command": "agentDeckCoordinator.bind",
+        "category": "Agent Dashboard",
+        "title": "关联历史会话（只读）"
+      },
+      {
+        "command": "agentDeckCoordinator.refresh",
+        "category": "Agent Dashboard",
+        "title": "重新同步后台终端"
+      }
+    ]
+  }
+}

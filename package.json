@@ -1,0 +1,13 @@
+{
+  "name": "agent-dashboard",
+  "private": true,
+  "version": "0.7.0",
+  "type": "module",
+  "description": "Agent Dashboard — local project manager for Agent Deck v1.16.48 and SSH sessions",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server.mjs --open",
+    "test": "node --test tests/*.test.mjs",
+    "test:integration": "node tests/isolated-integration.mjs"
+  }
+}
