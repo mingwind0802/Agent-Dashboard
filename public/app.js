@@ -561,17 +561,29 @@ try {
   if (Number.isFinite(prior?.at) && prior.at <= Date.now() && prior.rows && typeof prior.rows === 'object')
     departure = prior
 } catch {}
+function saveDeparture() {
+  try {
+    localStorage.setItem(visitKey, JSON.stringify(departure))
+  } catch {}
+}
 function checkpoint(reason = 'away') {
   if (!db?.outcomes) return
+  // Only an explicit read advances past an unread change. On the first
+  // departure the original baseline may still exist solely in memory.
+  if (reason === 'away' && departure && unreadChanges()) {
+    if (departure.reason === 'first') {
+      departure = { ...departure, reason }
+      saveDeparture()
+    }
+    return
+  }
   const rows = Object.create(null)
   for (const n of activeTasks()) if (n.trackKey) rows[n.trackKey] = [n.revision, taskState(n)]
   // An outcome is also remembered when we leave with no live tasks.
   for (const n of db.outcomes) rows[n.trackKey] = [n.revision, n.status]
   departure = { at: Date.now(), rows, reason }
   if (reason === 'first') return
-  try {
-    localStorage.setItem(visitKey, JSON.stringify(departure))
-  } catch {}
+  saveDeparture()
   if (db.sharing || db.remote?.write) {
     api('checkpoint', { rows, reason }).catch(() => {
       if (reason === 'read') toast('当前浏览器已读，未能同步到其他设备。')
@@ -607,8 +619,12 @@ function noLongerListed() {
 function hasProjects() {
   return !!(activeTasks().length || visibleOutcomes().length || noLongerListed())
 }
+function unreadChanges() {
+  return activeTasks().filter(changed).length + (db.outcomes || []).filter(changed).length + noLongerListed()
+}
 function showReturn() {
-  if (modal.open || localBusy || page !== 'chat') {
+  const editing = document.activeElement === field && field.value.trim()
+  if (modal.open || localBusy || page !== 'chat' || (returnRequested && (side || editing))) {
     returnRequested = false
     return
   }
@@ -637,7 +653,7 @@ function projectButton(n) {
     '</button>'
   )
 }
-function drawProjectBar(nodes) {
+function drawProjectBar(nodes, delta) {
   const bar = $('focusBar')
   bar.hidden = !db.messages.length || (!hasProjects() && !viewingProjects)
   if (bar.hidden) return
@@ -655,7 +671,9 @@ function drawProjectBar(nodes) {
       : '') +
       btn(
         'overview',
-        viewingProjects ? icon('chat') + '返回主对话' : icon('tasks') + '全部项目 · ' + nodes.length,
+        viewingProjects
+          ? icon('chat') + '返回主对话'
+          : icon('tasks') + '全部项目 · ' + (delta ? delta + ' 项变化' : nodes.length),
         '',
         'project-link',
       ),
@@ -1493,12 +1511,10 @@ function draw() {
   }
   const nodes = activeTasks()
   const strip = $('returnStrip')
-  const delta =
-    page !== 'chat' &&
-    nodes.filter(changed).length + visibleOutcomes().filter(changed).length + noLongerListed()
+  const delta = page !== 'chat' || !viewingProjects ? unreadChanges() : 0
   const pending = page !== 'chat' && nodes.filter(attention).length
   const reports = page !== 'chat' && (db.outcomes || []).filter((n) => n.deliveryKey).length
-  strip.hidden = !delta && !pending && !reports
+  strip.hidden = page === 'chat' || (!delta && !pending && !reports)
   if (!strip.hidden)
     strip.textContent =
       '多项目总览　' +
@@ -1509,7 +1525,7 @@ function draw() {
       (reports ? ' · ' + reports + ' 项待验收' : '') +
       '　›'
   const sessionCount = sessionList().length
-  drawProjectBar(nodes)
+  drawProjectBar(nodes, delta)
   drawTree()
   const managerFailed = managerUnavailable()
   paint(
@@ -1718,11 +1734,11 @@ async function sync(poll = false) {
   if (detailId && modal.open) {
     const t = task(detailId),
       s = t?.stages.at(-1)
-    if (!t || !s) return
+    if (!t) return
     const box = modal.querySelector('details[open] pre')
     if (
       box &&
-      s.output &&
+      s?.output &&
       !(Date.parse(box.dataset.last) > Date.parse(s.last)) &&
       box.closest('details') === modal.querySelectorAll('details[data-stage]')[t.stages.length - 1] &&
       box.textContent !== s.output
@@ -1733,16 +1749,22 @@ async function sync(poll = false) {
       if (atBottom) box.scrollTop = box.scrollHeight
     }
     const node = activeTasks().find((n) => n.taskId === t.id)
+    const answer = modal.querySelector('[data-a="answerDecision"]')
+    if (answer && !$('decisionText').readOnly) {
+      if (modal.dataset.questionKey !== node?.decisionKey && $('decisionText').value.trim()) {
+        $('error').textContent = '问题已变化，未发送的答复仍保留在这里。请重新打开详情核对。'
+        answer.disabled = true
+        return
+      }
+      if (answer.disabled) {
+        answer.disabled = false
+        $('error').textContent = ''
+      }
+    }
     if (
-      modal.dataset.questionKey &&
-      modal.dataset.questionKey !== node?.decisionKey &&
-      $('decisionText')?.value.trim()
-    ) {
-      $('error').textContent = '问题已变化，未发送的答复仍保留在这里。请重新打开详情核对。'
-      modal.querySelector('[data-a="answerDecision"]').disabled = true
-    } else if (
       (modal.dataset.status !== t.status ||
-        modal.dataset.planKey !== (s.key || '') ||
+        modal.dataset.planKey !== (s?.key || '') ||
+        modal.dataset.stageId !== (s?.id || '') ||
         modal.dataset.deliveryKey !== reportVersion(t.id) ||
         modal.dataset.auditKey !== auditVersion(t) ||
         modal.dataset.attentionVersion !== decisionVersion(node)) &&
@@ -1753,6 +1775,8 @@ async function sync(poll = false) {
 }
 function switchPage(k) {
   returnRequested = false
+  const restoreTranscript = k === 'chat' && (page !== 'chat' || viewingProjects)
+  if (page === 'chat' && !viewingProjects) transcriptScroll = $('stream').scrollTop
   if (k === 'chat') viewingProjects = false
   clearTimeout(archive.timer)
   archive.timer = null
@@ -1793,6 +1817,7 @@ function switchPage(k) {
     }
   }
   draw()
+  if (restoreTranscript) $('stream').scrollTop = Math.min(transcriptScroll, $('stream').scrollHeight)
   if (k === 'term') reload().catch(error)
 }
 let loading = false,
@@ -2867,8 +2892,7 @@ function auditPanel(t) {
               (f) =>
                 '<p><b>' +
                 esc(f.file) +
-                ' #' +
-                esc(f.line) +
+                (f.line === 0 ? ' · 文件变更' : ' #' + esc(f.line)) +
                 '</b><br>' +
                 esc(f.issue) +
                 '<br>' +
@@ -3012,6 +3036,7 @@ function detail(id, snapshot) {
   detailId = id
   modal.dataset.status = t.status
   modal.dataset.planKey = last?.key || ''
+  modal.dataset.stageId = last?.id || ''
   modal.dataset.attentionVersion = decisionVersion(node)
   modal.dataset.questionKey = node?.decisionKey || ''
   modal.dataset.deliveryKey = report
@@ -3414,6 +3439,8 @@ async function act(a, id, b) {
     const text = $('decisionText').value.trim()
     if (!text) throw Error('请先写下你的答复。')
     const key = modal.dataset.questionKey
+    if (!key || key !== activeTasks().find((n) => n.taskId === id)?.decisionKey)
+      throw Error('问题已变化，请重新打开详情核对。')
     const input = $('decisionText')
     input.readOnly = b.disabled = true
     let result
@@ -3766,12 +3793,19 @@ async function act(a, id, b) {
     )
       return
     if (a === 'stop' && !confirm('停止后续调度，已启动的远端进程仍会继续。确认吗？')) return
-    if (a === 'release' && !confirm('请先核对原会话已结束。解除后，该目录的排队任务可以启动。')) return
+    const checkedTerminal = a === 'release' && task(id)?.vscodeDirect
+    if (a === 'release' && !confirm(checkedTerminal
+      ? '请核对原 VS Code 终端，确认没有任务继续写入，也没有未提交的文字。解除后允许该终端接收新派单，目录排队任务可以启动。不会重发原消息。'
+      : '请先核对原会话已结束。解除后，该目录的排队任务可以启动。')) return
     b.disabled = true
     const caption = b.innerHTML
     b.innerHTML = spin
     try {
-      const snapshot = await api(a, { id, ...(a === 'approve' && { planKey: modal.dataset.planKey }) })
+      const snapshot = await api(a, {
+        id,
+        ...(a === 'approve' && { planKey: modal.dataset.planKey }),
+        ...(checkedTerminal && { checkedTerminal: true }),
+      })
       await sync()
       if (modal.open && detailId === id) detail(id, a === 'sync' ? snapshot : undefined)
     } finally {
@@ -3839,7 +3873,7 @@ $('composer').onsubmit = async (e) => {
   try {
     if (replyTo) await api('askReply', { id: replyTo, question: text })
     else await api('send', p)
-    await sync()
+    await sync().catch(() => toast('消息已提交，暂时无法更新进展。请不要重复发送。'))
   } catch (e) {
     if (!field.value && !workingDirectory && !focus && !attachment) {
       field.value = text
@@ -3866,11 +3900,11 @@ async function boot() {
   returnRequested = true
   await sync()
   const onReturn = () => resumeOverview().catch(() => toast('暂时无法更新进展，正在重试…'))
+  // Visible windows can lose focus to another monitor, the address bar
+  // or a native dialog. Only page lifecycle events mean the user left.
   document.addEventListener('visibilitychange', () => (document.hidden ? leave() : onReturn()))
   window.addEventListener('pagehide', leave)
   window.addEventListener('pageshow', onReturn)
-  window.addEventListener('blur', leave)
-  window.addEventListener('focus', onReturn)
   let polling = false
   setInterval(async () => {
     if (document.hidden || (remotePage && polling)) return

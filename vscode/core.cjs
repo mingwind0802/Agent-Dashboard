@@ -2,6 +2,7 @@
 const { randomBytes } = require('node:crypto')
 const { stripVTControlCharacters } = require('node:util')
 const protocol = 4
+const maxTextLength = 2000
 const id = () => randomBytes(16).toString('hex')
 const aliasRx = /^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,180}$/
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
@@ -92,7 +93,7 @@ function safeText(value) {
   )
     return ''
   const line = value.trim().replace(/[\r\n\t]+/g, ' ')
-  return line && line.length <= 2000 ? line : ''
+  return line && line.length <= maxTextLength ? line : ''
 }
 const pid = (n) => Number.isSafeInteger(n) && n > 0
 const automatic = (data) =>
@@ -154,6 +155,7 @@ function terminalInfo(row, active, workspace) {
 module.exports = {
   id,
   protocol,
+  maxTextLength,
   tools,
   pid,
   authority,

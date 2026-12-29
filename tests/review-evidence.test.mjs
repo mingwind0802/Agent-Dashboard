@@ -100,6 +100,8 @@ test('review input checks include the full goal and paths but allow public versi
   assert.throws(() => assertReviewSafe('目标'.repeat(1800) + ' token=' + commit), blocked(/凭据/))
   assert.throws(() => assertReviewSafe('测试', ['safe.js', 'src/.env.local']), blocked(/路径/))
   assert.throws(() => assertReviewSafe('Bearer abcd'), blocked(/凭据/))
+  for (const key of ['+ssh-ed25519 abc/def', '-ssh-rsa xyz', '+ssh-ed25519 AAAA/ffff test'])
+    assert.throws(() => assertReviewSafe('patch\n' + key), blocked(/凭据/))
 })
 
 test('Git delivers one cumulative patch with committed, staged, deleted and untracked files, without writing', async (t) => {
@@ -134,6 +136,63 @@ test('Git delivers one cumulative patch with committed, staged, deleted and untr
   assert.notEqual((await f.collect(base)).version, result.version)
   await assert.rejects(f.collect(base, wsl), blocked(/基线/))
   await assert.rejects(f.collect({ ...base, head: result.head }), blocked(/基线/))
+})
+
+test('Git CRLF conversion keeps a one-line change small before and after staging and detects divergence', async (t) => {
+  for (const attrs of [false, true]) {
+    const f = fixture(t)
+    if (attrs) f.write('.gitattributes', 'initial.js text eol=crlf\n')
+    else f.git('config', 'core.autocrlf', 'true')
+    const prefix = 'unchanged line\n'.repeat(3500)
+    f.write('initial.js', prefix + 'old\n')
+    f.git('add', '.')
+    f.git('commit', '-qm', 'before')
+    const edit = (line) => f.write('initial.js', (prefix + line + '\n').replaceAll('\n', '\r\n'))
+    edit('old')
+    const base = await f.capture()
+    edit('new')
+    const result = await f.collect(base)
+    assert.match(result.diff, /-old\n\+new\n/)
+    assert.ok(result.diff.length < 300)
+    f.git('-c', 'core.autocrlf=true', 'add', 'initial.js')
+    assert.deepEqual(await f.collect(base), result)
+    edit('other')
+    await assert.rejects(f.collect(base), blocked(/暂存区/))
+  }
+})
+
+test('CRLF is preserved without conversion and for -text or existing auto-detected CRLF blobs', async (t) => {
+  const f = fixture(t)
+  f.write('legacy.js', 'before\r\n')
+  f.git('add', 'legacy.js')
+  f.git('commit', '-qm', 'before')
+  const plain = await f.capture()
+  f.write('initial.js', 'raw\r\n')
+  assert.match((await f.collect(plain)).diff, /\+raw\r\n/)
+  f.write('initial.js', 'const initial = 1\n')
+  f.write('.gitattributes', 'initial.js -text\nlegacy.js text=auto\n')
+  f.git('config', 'core.autocrlf', 'true')
+  f.git('add', '.gitattributes')
+  f.git('commit', '-qm', 'attributes')
+  const base = await f.capture()
+  f.write('initial.js', 'raw\r\n')
+  f.write('legacy.js', 'after\r\n')
+  const result = await f.collect(base)
+  assert.match(result.diff, /\+raw\r\n/)
+  assert.match(result.diff, /-before\r\n\+after\r\n/)
+})
+
+test('a tracked directory replaced with a regular file includes the deletion and addition', async (t) => {
+  const f = fixture(t)
+  mkdirSync(join(f.cwd, 'folder'))
+  f.write('folder/file', 'old\n')
+  f.git('add', 'folder/file')
+  f.git('commit', '-qm', 'folder')
+  const base = await f.capture()
+  unlinkSync(join(f.cwd, 'folder/file'))
+  rmSync(join(f.cwd, 'folder'), { recursive: true })
+  f.write('folder', 'new\n')
+  assert.deepEqual((await f.collect(base)).files, ['folder', 'folder/file'])
 })
 
 test('untouched dirty files never enter a patch and edits to them block the whole review', async (t) => {

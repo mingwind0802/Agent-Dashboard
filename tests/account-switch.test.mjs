@@ -170,6 +170,37 @@ test('worker waits for release, then binds to the same AGY conversation, not a r
   assert.equal(f.sends[0].id, 'ad-2')
   assert.equal(f.starts.length, 0)
 })
+test('implicit recovery targets the prior conversation or asks for one, never switches the manager', async () => {
+  const f = setup()
+  await f.say('用备用号恢复原会话')
+  assert.match(f.db.messages.at(-1).text, /会话编号/)
+  f.db.lastThread = 'H34'
+  f.row.path = '/repo/client/src'
+  f.db.hosts.push({ ...f.host, id: 'nested', path: '/repo/client' })
+  f.unlock()
+  await f.say('用备用号恢复原会话')
+  assert.equal(f.db.tasks[0].hostId, 'nested')
+  assert.equal(f.db.tasks[0].agyAccount, 'alternate')
+  assert.equal(f.manager.config.account, 'default')
+})
+
+test('resuming after delivery preserves prior acceptance and captures a new baseline on followup', async () => {
+  const f = setup()
+  f.unlock()
+  await f.say('H34 换到备用号')
+  const [first] = f.db.tasks
+  Object.assign(first, { status: 'done', linked: false, acceptedAt: 'before', audit: { base: 'old' } })
+  await f.say('H34 换回主号')
+  const [next] = f.db.tasks
+  assert.notEqual(next, first)
+  assert.equal(first.acceptedAt, 'before')
+  assert.equal(next.acceptedAt, undefined)
+  f.engine.flow = { captureBaseline: async () => 'new' }
+  await f.engine.follow(next, '核对新改动')
+  assert.equal(next.audit.base, 'new')
+  assert.equal(first.audit.base, 'old')
+})
+
 test('a mismatched process cannot receive a followup', async () => {
   const f = setup()
   f.unlock()

@@ -35,7 +35,7 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, separators=(',', ':')).encode()).hexdigest()
 
 
-def git(*args):
+def git(*args, data=None):
     # No checkout, external diff, textconv, clean filters, hooks or lazy fetch.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_CONFIG_GLOBAL=os.devnull,
@@ -46,7 +46,7 @@ def git(*args):
                            '-c', 'core.hooksPath=' + os.devnull, '-c', 'core.untrackedCache=false',
                            '-c', 'core.ignoreStat=false', '-c', 'core.trustctime=true',
                            '-c', 'core.checkStat=default', *args],
-                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          env=env, input=data, stdin=subprocess.DEVNULL if data is None else None, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, timeout=9)
     check(proc.returncode == 0, 'history')
     check(len(proc.stdout) <= 8 * 1024 * 1024, 'size')
@@ -139,7 +139,7 @@ def read_file(name):
     check(not any(p.is_symlink() for p in path.parents), 'path')
     try:
         st = path.lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return None, b''
     check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, 'path')
     if PRIVATE.search(name):
@@ -168,6 +168,39 @@ def base_bytes(entry):
     raw = git('cat-file', 'blob', oid)
     check(blob_id(raw, oid) == oid, 'history')
     return raw
+
+
+def line_endings(paths):
+    # check-attr reads declarations only. Never ask Git to clean a worktree
+    # file, since that could execute an arbitrary repository filter.
+    auto = git('config', '--default', 'false', '--get', 'core.autocrlf').strip().lower()
+    attrs = ('text', 'eol', 'crlf', 'filter', 'ident', 'working-tree-encoding')
+    data = b''.join(name.encode('utf-8') + b'\0' for name in paths)
+    rows = git('check-attr', '-z', '--stdin', *attrs, data=data).decode('utf-8').split('\0')
+    check(rows.pop() == '' and len(rows) == 3 * len(paths) * len(attrs), 'history')
+    by_path = {}
+    for i in range(0, len(rows), 3):
+        name, key, value = rows[i:i+3]
+        by_path.setdefault(name, {})[key] = value
+    return auto in (b'true', b'input', b'yes', b'on', b'1'), by_path
+
+
+def git_content(raw, name, staged, settings):
+    auto, by_path = settings
+    attr = by_path[name]
+    if any(attr[k] not in ('unspecified', 'unset') for k in ('filter', 'ident', 'working-tree-encoding')):
+        return raw
+    text = attr['text'] if attr['text'] != 'unspecified' else attr['crlf']
+    if text == 'unset':
+        return raw
+    explicit = text in ('set', 'input') or (text == 'unspecified' and attr['eol'] in ('crlf', 'lf'))
+    if not explicit:
+        if text != 'auto' and not (text == 'unspecified' and auto):
+            return raw
+        # Automatic conversion preserves files already indexed with CRLF.
+        if staged and b'\r\n' in base_bytes(staged):
+            return raw
+    return raw.replace(b'\r\n', b'\n')
 
 
 def text_lines(raw):
@@ -215,6 +248,7 @@ def take(root, baseline, emit):
     files, chunks = [], []
     size = scanned = 0
     stamps = []
+    endings = None
     for name in sorted(paths):
         mode, raw = read_file(name)
         scanned += len(raw)
@@ -227,6 +261,16 @@ def take(root, baseline, emit):
             mode = (staged or tip)[0] if staged or tip else '100644'
         disk = (mode, blob_id(raw, head)) if mode else None
         snapshot = digest([tip, staged, disk])
+        if (head and mode and disk != staged and b'\r\n' in raw and
+                b'\0' not in raw and not re.search(rb'\r(?!\n)', raw)):
+            if endings is None:
+                endings = line_endings(paths)
+            logical = git_content(raw, name, staged, endings)
+            if logical != raw:
+                raw = logical
+                disk = (mode, blob_id(raw, head))
+                # Bind both physical and normalized bytes for the two reads.
+                snapshot = digest([snapshot, disk])
         stamps.append([key, snapshot])
         if not baseline:
             if disk != tip or staged != tip:

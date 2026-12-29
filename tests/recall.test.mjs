@@ -120,6 +120,31 @@ test('unknown IDs, stale terminals, manager disagreement and negative instructio
   await f.say('让 ' + f.ref + ' 继续检查样式')
   assert.equal(f.sent.length + f.launches.length, 0)
 })
+test('HTML headings, mobile web, codec and GPU names do not pin a live or missing history', async (t) => {
+  const f = auto(t, () => 'N1')
+  for (const text of [
+    '帮我修复 h1 和 h2 标题的间距',
+    '修复 H5 页面按钮',
+    '让 H5 页面按钮切换颜色',
+    '帮我修复 H264 解码',
+    '增加 H100 设备检测',
+  ]) {
+    await f.say(text)
+    const request = f.inputs.at(-1)?.data
+    assert.equal(request?.input, text)
+    assert.equal(request.intent, 'dispatch', text)
+    assert.ok(request.destinations, text)
+    assert.equal(request.historyEvidence, undefined)
+    assert.equal(f.sent.length, 0)
+  }
+  await f.say('让 ' + f.ref + ' 继续核对 H5 页面')
+  assert.equal(f.sent.length, 1)
+  assert.equal(f.sent[0].historyRef, f.ref)
+  await f.say('让 ' + f.ref + ' 给我解释 h1 标签')
+  assert.equal(f.sent.length, 2)
+  await f.say('让 ' + f.ref + ' 和 T001 一起继续')
+  assert.equal(f.sent.length, 2)
+})
 test('hypothetical, deferred and progress requests stay local even when the manager insists on dispatch', async (t) => {
   const f = auto(t)
   const decisions = []

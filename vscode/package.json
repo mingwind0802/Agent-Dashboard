@@ -3,7 +3,7 @@
   "displayName": "Agent Dashboard",
   "description": "将本机调度台的任务转交给已核验身份的 VS Code 远程 AI 终端。",
   "publisher": "agent-deck-local",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "files": [
     "core.cjs",

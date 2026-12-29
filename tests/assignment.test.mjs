@@ -109,6 +109,20 @@ test('an existing AGY session and a pinned terminal keep their original identity
     assert.equal(handoff.selectedTool, 'antigravity')
   }
 })
+test('note substrings cannot displace another project, and new read-only roles only see fresh candidates', () => {
+  const terminals = [{ ...original, note: 'api' }]
+  assert.ok(choices('修复 rapid 项目', { terminals }).choices.some((c) => c.hostId === 'west'))
+  assert.ok(choices('增加测试覆盖', { terminals: [{ ...original, note: '测试' }] }).choices.some((c) => c.hostId === 'west'))
+  assert.deepEqual(choices('让 api 继续核对', { terminals }).choices.map((c) => c.id), ['H7'])
+  for (const msg of [
+    '启动一个 AGY 军师，分析迁移方案',
+    '创建一个 AGY 的代码审查员',
+    '开个 AGY 会话，请它做代码评审',
+  ]) {
+    const { choices: list } = choices(msg)
+    assert.ok(list.length > 0 && list.every((c) => !c.original), msg)
+  }
+})
 
 test('explicit tools, alternate AGY accounts and named planner/executor override the preference', async () => {
   for (const name of ['agy -a', 'AGY 备用号', 'ＡＧＹ －ａ']) {

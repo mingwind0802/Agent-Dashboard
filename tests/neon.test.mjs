@@ -5,6 +5,7 @@ import { EventEmitter } from 'node:events'
 import { NeonManager, parseDecision, model } from '../lib/neon.mjs'
 import { Dispatch, fresh } from '../lib/dispatch.mjs'
 import { Fleet, matchingTerminals } from '../lib/fleet.mjs'
+import { route } from '../lib/manager.mjs'
 
 const h = {
   kind: 'ssh',
@@ -79,6 +80,46 @@ function stream(change = {}, bad = false, sideResponse) {
 }
 test('the AGY router cannot interpret naming output as a dispatch', () => {
   assert.throws(() => parseDecision(JSON.stringify({ items: [] })))
+})
+function failingHandshake(stderr) {
+  const children = []
+  const manager = new NeonManager({
+    launch() {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill() {},
+      })
+      children.push(child)
+      queueMicrotask(() => {
+        child.stdin.emit('error', Error('EPIPE'))
+        child.stderr.write(stderr)
+        child.emit('close', 1)
+      })
+      return child
+    },
+  })
+  return { manager, children }
+}
+test('AGY reports quota trouble even when the input pipe closes before the CLI diagnostic', async () => {
+  for (const message of ['capacity unavailable', 'exhausted', 'login required']) {
+    const { manager, children } = failingHandshake(message)
+    const decision = await route('修复按钮', { hosts: [h] }, { neon: (data) => manager.decide(h, data) })
+    assert.equal(decision.intent, 'clarify')
+    assert.equal(decision.quota, message !== 'login required')
+    assert.match(decision.reply, decision.quota ? /额度不足/ : /登录/)
+    assert.equal(children.length, 1)
+  }
+})
+test('closing AGY during handshake backoff cancels the retry before another process can start', async () => {
+  const { manager, children } = failingHandshake('network timeout')
+  const pending = manager.decide(h, {})
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(manager.session, null)
+  manager.close()
+  await assert.rejects(pending, /关闭/)
+  assert.equal(children.length, 1)
 })
 test('AGY side chat has a separate read-only policy and returns only plain answers', async () => {
   const data = {

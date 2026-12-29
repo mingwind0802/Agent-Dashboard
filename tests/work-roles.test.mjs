@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ambiguousRole, requestedRole, specifiesModel } from '../lib/work-roles.mjs'
+import { requestedModel, ASTRA } from '../lib/model-policy.mjs'
 
 test('only explicit new sessions select read-only consultant or reviewer roles', () => {
   for (const text of [
@@ -22,6 +23,13 @@ test('only explicit new sessions select read-only consultant or reviewer roles',
     '新开一个独立会话，做代码审查',
     '新开任务，用 AGY 做代码审查',
     '单独开一个 OpenCode reviewer',
+    '新开一个 Codex 的代码审查员',
+    '新开一个 Codex 会话给我做代码审查',
+    '启动一个 AGY 会话，请让它做代码评审',
+    '开个 Codex 的代码审阅会话',
+    '新开一个 Codex，做一次代码审查',
+    '创建一个 Astra 审查会话',
+    '新开一个 Codex 的 GPT-6.3-Astra 高推理代码审查员',
   ]) {
     assert.equal(requestedRole(text), 'reviewer', text)
     assert.equal(ambiguousRole(text), false, text)
@@ -40,6 +48,7 @@ test('implementation tasks that mention roles or products do not change the work
     '修复审查任务的加载状态',
     '开发 DeepSeek 相关功能',
     '查询代码审查的进度',
+    '修复只读任务的状态',
   ]) {
     assert.equal(requestedRole(text), undefined, text)
     assert.equal(ambiguousRole(text), false, text)
@@ -55,10 +64,23 @@ test('a negative, mixed or unclear role request is never a writable fallback', (
     '新开军师和代码审查员',
     '请让军师分析现状',
     '交给审查员核对改动',
+    '请让 Codex 做代码审查',
+    '让它进行代码评审',
+    '新开一个会话，对这次改动做代码审查',
+    '让 Astra 审查代码',
+    '请新开一个会话做只读检查',
   ]) {
     assert.equal(requestedRole(text), undefined, text)
     assert.equal(ambiguousRole(text), true, text)
   }
+})
+
+test('a named model cannot erase a read-only role or silence a conflicting model request', () => {
+  const msg = '启动一个 Astra 高推理军师会话'
+  assert.equal(requestedRole(msg), 'consult')
+  assert.deepEqual(requestedModel(msg), { model: ASTRA, effort: 'high' })
+  for (const conflict of ['用 Astra 或 DeepSeek 审查', '用 DeepSeek 和 Sol 核对代码'])
+    assert.equal(requestedModel(conflict)?.blocked, true)
 })
 
 test('explicit model requests remain detectable across wording, versions and role order', () => {

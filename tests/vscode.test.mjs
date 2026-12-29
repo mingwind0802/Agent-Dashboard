@@ -93,6 +93,7 @@ function setup(t, opts = {}) {
   const fake = async (op, payload) => {
     events.push({ op, payload })
     if (op === 'poll') {
+      if (opts.failPoll) throw Error('heartbeat lost')
       const slot = payload.terminals[0]
       const result = { ok: true, protocol: opts.protocol ?? C.protocol, targets: [], jobs: [] }
       if (!slot) return result
@@ -115,7 +116,7 @@ function setup(t, opts = {}) {
       return { ...result, targets: [target], jobs: opts.noJob ? [] : [job] }
     }
     if (op === 'check') {
-      opts.onCheck?.({ win, term, instance, phase: payload.phase })
+      await opts.onCheck?.({ win, term, instance, phase: payload.phase })
       return { ...payload, ok: true, issued: Date.now(), ...opts.check }
     }
     return { ok: true }
@@ -228,6 +229,29 @@ test('changes after text prevent an unverified Enter, even when focus was only t
     f.instance.dispose()
   }
 })
+test('a missed heartbeat cannot cancel a fresh grant or override conflicting terminal evidence', async (t) => {
+  for (const change of ['offline', 'missingPid', 'newPid', 'newTarget']) {
+    const pending = Promise.withResolvers()
+    const opts = { onCheck: ({ phase }) => phase === 'commit' ? pending.promise : undefined }
+    const f = setup(t, opts)
+    await f.sync()
+    assert.equal(f.sent.length, 1)
+    if (change === 'offline') opts.failPoll = true
+    if (change === 'missingPid') f.term.processId = Promise.resolve(undefined)
+    if (change === 'newTarget') opts.target = { conversationId: other }
+    await f.sync()
+    if (change === 'missingPid') f.term.processId = Promise.resolve(42)
+    if (change === 'newPid') f.term.processId = Promise.resolve(99)
+    pending.resolve()
+    await setImmediate()
+    const interrupted = change.startsWith('new')
+    assert.equal(f.sent.length, interrupted ? 1 : 2, change)
+    assert.deepEqual(f.events.filter((e) => e.op === 'ack').map((e) => e.payload.state),
+      [interrupted ? 'partial' : 'submitted'])
+    f.instance.dispose()
+  }
+})
+
 test('explicit read-only binding never inserts a message', async (t) => {
   const f = setup(t, { noJob: true, target: { conversationId: undefined, verified: false } })
   await f.instance.bind()

@@ -193,8 +193,16 @@ function fixture({
     } else throw Error('Unexpected API request ' + op)
     return { ok: true, status: 200, json: async () => response }
   }
+  const events = {}
   const context = {
     URL,
+    URLSearchParams,
+    location: { hash: '' },
+    window: {
+      addEventListener(type, handler) {
+        events[type] = handler
+      },
+    },
     localStorage: {
       getItem(key) {
         return storage.get(key) ?? null
@@ -215,10 +223,13 @@ function fixture({
       querySelectorAll() {
         return []
       },
-      addEventListener() {},
+      addEventListener(type, handler) {
+        events[type] = handler
+      },
     },
     fetch,
     setTimeout() {},
+    setInterval() {},
     clearTimeout() {},
     confirm(message) {
       if (onConfirm) return onConfirm(message)
@@ -227,7 +238,7 @@ function fixture({
   }
   runInNewContext(
     app +
-      '\nthis.ui={act,sync,switchPage,leave,resumeOverview,open:()=>{returnRequested=true;return sync()}}',
+      '\nthis.ui={boot,act,sync,switchPage,leave,resumeOverview,open:()=>{returnRequested=true;return sync()}}',
     context,
   )
   const send = async (text) => {
@@ -246,6 +257,8 @@ function fixture({
     })
   return {
     ...context.ui,
+    document: context.document,
+    events,
     $,
     db,
     nativeSessions,
@@ -618,6 +631,117 @@ test('first visit and reopening retain new delivery when the last active task le
     assert.doesNotMatch(ui.$('stream').innerHTML, /当前 &lt;报告&gt;/)
     assert.equal(ui.sends.length, 0)
   }
+})
+
+test('only a page departure triggers the automatic overview, not a visible window blur', async () => {
+  const ui = returning()
+  const { events, document, $, storage } = ui
+  await ui.boot()
+  await ui.act('overview')
+  const original = storage.get('ad.overview.v1')
+  await events.blur?.()
+  await events.focus?.()
+  assert.equal(storage.get('ad.overview.v1'), original)
+  assert.match($('stream').innerHTML, /原主对话/)
+  document.hidden = true
+  await events.visibilitychange()
+  ui.db.taskView[1].revision = 'updated'
+  document.hidden = false
+  await events.visibilitychange()
+  assert.match($('stream').innerHTML, /项目进度总览.*1 项变化/)
+})
+
+test('leaving twice keeps unread changes until they are explicitly acknowledged', async () => {
+  const ui = returning()
+  const { $, db, storage } = ui
+  await ui.open()
+  db.taskView[0].revision = 'first change'
+  await ui.sync()
+  ui.leave()
+  await ui.resumeOverview()
+  assert.match($('stream').innerHTML, /1 项变化/)
+  const baseline = storage.get('ad.overview.v1')
+  ui.leave()
+  db.taskView[1].revision = 'second change'
+  await ui.resumeOverview()
+  assert.match($('stream').innerHTML, /2 项变化/)
+  assert.equal(storage.get('ad.overview.v1'), baseline)
+  await ui.act('markRead')
+  assert.match($('stream').innerHTML, /暂无新进展/)
+})
+
+test('returning while editing keeps the main conversation and shows a way to inspect changes', async () => {
+  const ui = returning()
+  const { $, db } = ui
+  await ui.sync()
+  ui.document.activeElement = $('message')
+  $('message').value = '正在编辑'
+  ui.leave()
+  db.taskView[0].revision = 'changed'
+  await ui.resumeOverview()
+  await ui.sync()
+  assert.match($('stream').innerHTML, /原主对话/)
+  assert.match($('focusBar').innerHTML, /1 项变化/)
+  assert.equal($('message').value, '正在编辑')
+  await ui.act('overview')
+  assert.match($('stream').innerHTML, /1 项变化/)
+})
+
+test('the return strip preserves the transcript position across pages', async () => {
+  const ui = returning()
+  const { $, db } = ui
+  await ui.sync()
+  $('stream').scrollTop = 47
+  ui.switchPage('tasks')
+  $('stream').scrollTop = 0
+  db.taskView[0].revision = 'new'
+  await ui.sync()
+  await ui.act('returnProjects')
+  assert.match($('stream').innerHTML, /1 项变化/)
+  await ui.act('overview')
+  assert.match($('stream').innerHTML, /原主对话/)
+  assert.equal($('stream').scrollTop, 47)
+})
+
+test('a successful submission followed by a failed poll cannot refill or resend the composer', async () => {
+  let offline = false
+  const ui = returning({
+    onReadState() {
+      if (offline) throw Error('offline')
+    },
+  })
+  const { $, sends } = ui
+  await ui.sync()
+  await ui.act('external', 'dev/ext-4')
+  await ui.act('askTerminal', 'dev/ext-4')
+  offline = true
+  await ui.send('只发一次')
+  assert.equal($('message').value, '')
+  assert.equal($('context').innerHTML, '')
+  assert.match($('toast').textContent, /已提交.*不要重复/)
+  await ui.send()
+  assert.equal(sends.length, 1)
+  offline = false
+  await ui.sync()
+  assert.match($('stream').innerHTML, /只发一次/)
+})
+
+test('task details refresh before the first stage exists and as it arrives', async () => {
+  const ui = returning()
+  const { db, $ } = ui
+  const task = db.tasks[0]
+  task.stages = []
+  task.status = db.taskView[0].status = 'starting'
+  await ui.sync()
+  await ui.act('detail', 'T0')
+  task.status = db.taskView[0].status = 'dispatchBlocked'
+  task.dispatchIssue = { reason: '需要等待额度' }
+  await ui.sync()
+  assert.match($('modal').innerHTML, /需要等待额度.*重新派发/)
+  task.status = db.taskView[0].status = 'executing'
+  task.stages.push({ role: 'work', tool: 'codex', id: 's', output: '第一条输出' })
+  await ui.sync()
+  assert.match($('modal').innerHTML, /第一条输出/)
 })
 
 test('marking changes read preserves an unaccepted report, review is a draft and accepting only records this version', async () => {
@@ -1065,6 +1189,45 @@ test('a return with a modal open is not replayed by later polling', async () => 
   assert.match(ui.$('stream').innerHTML, /原主对话/)
 })
 
+test('a failed answer preflight unlocks the same question, never a changed question', async () => {
+  let attempts = 0
+  const ui = returning({
+    onAnswer() {
+      attempts++
+      throw Error('无法核实')
+    },
+  })
+  const { $, db } = ui
+  db.tasks[0].status = 'waiting'
+  const node = db.taskView[0]
+  Object.assign(node, { status: 'waiting', attention: 'decision', decisionKey: 'ask1', question: '是否继续？' })
+  await ui.sync()
+  await ui.act('detail', 'T0')
+  const button = {}
+  $('modal').querySelector = (q) =>
+    q === '[data-a="answerDecision"]' || (q === 'button:disabled' && button.disabled) ? button : null
+  $('decisionText').value = '继续'
+  await assert.rejects(ui.act('answerDecision', 'T0', button), /无法核实/)
+  assert.equal(button.disabled, false)
+  assert.equal($('decisionText').readOnly, false)
+  node.decisionKey = ''
+  await ui.sync()
+  assert.equal(button.disabled, true)
+  node.decisionKey = 'ask1'
+  await ui.sync()
+  assert.equal(button.disabled, false)
+  assert.equal($('decisionText').value, '继续')
+  node.decisionKey = 'ask2'
+  node.question = '接受新方案？'
+  await ui.sync()
+  assert.equal(button.disabled, true)
+  await ui.act('answerDecision', 'T0', button)
+  assert.equal(attempts, 1)
+  $('decisionText').value = ''
+  await ui.sync()
+  assert.match($('modal').innerHTML, /接受新方案？/)
+})
+
 function repliesFixture(options = {}) {
   const calls = []
   const saved = new Map()
@@ -1104,6 +1267,17 @@ function repliesFixture(options = {}) {
   const submit = () => ui.$('sideComposer').onsubmit({ preventDefault() {} })
   return { ...ui, calls, input, submit }
 }
+test('a page return never takes the conversation away from an open side question', async () => {
+  const ui = repliesFixture()
+  await ui.sync()
+  await ui.act('sideOpen', 'a')
+  ui.input('还有哪些证据？')
+  ui.leave()
+  await ui.resumeOverview()
+  await ui.sync()
+  assert.match(ui.$('stream').innerHTML, /菜单已验收/)
+  assert.equal(ui.$('sideInput').value, '还有哪些证据？')
+})
 test('side questions are tied to one reply and preserve the main draft, target, and quota view', async () => {
   const ui = repliesFixture()
   const { $, calls, db } = ui

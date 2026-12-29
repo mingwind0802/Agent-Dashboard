@@ -5,6 +5,9 @@ const { join } = require('node:path')
 const { createHmac, timingSafeEqual } = require('node:crypto')
 
 const operations = new Set(['poll', 'check', 'ack', 'bind'])
+// A grant waits for history and code in parallel (up to 30s), then the
+// final foreground process scan (22s). Allow time for local IPC on each end.
+const checkTimeout = 60_000
 function sign(key, message) {
   return createHmac('sha256', key).update(message).digest('hex')
 }
@@ -67,10 +70,11 @@ async function call(op, data) {
         })
       },
     )
-    const timer = setTimeout(() => req.destroy(Error('调度台响应超时')), op === 'poll' ? 8000 : 15000)
+    const timeout = op === 'poll' ? 8000 : op === 'check' ? checkTimeout : op === 'bind' ? 25000 : 15000
+    const timer = setTimeout(() => req.destroy(Error('调度台响应超时')), timeout)
     req.on('close', () => clearTimeout(timer))
     req.on('error', reject)
     req.end(body)
   })
 }
-module.exports = { call, sign, verify }
+module.exports = { call, sign, verify, checkTimeout }

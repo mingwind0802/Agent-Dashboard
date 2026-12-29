@@ -53,6 +53,56 @@ test('dispatch preserves the goal and resolves a specific server and CLI', async
   assert.equal((await route('查询一下数据库并优化索引', selected)).intent, 'dispatch')
   assert.equal((await route('更新配置', ctx)).tool, 'codex')
 })
+test('report dates and common task titles cannot turn unrelated work into a follow-up', async () => {
+  const tasks = [
+    ...ctx.tasks,
+    { ...ctx.tasks[1], id: 'T003', title: '测试', status: 'done' },
+    { ...ctx.tasks[1], id: 'T004', title: '部署' },
+  ]
+  for (const msg of [
+    '报表增加 T-1 日期计算',
+    '增加 T4 显卡支持',
+    '修复登录页按钮',
+    '修复订单页部署问题并添加测试',
+    '部署预览环境',
+    '增加测试覆盖',
+  ]) {
+    const result = await route(msg, { ...ctx, tasks })
+    assert.equal(result.intent, 'dispatch', msg)
+    assert.equal(result.taskId, undefined, msg)
+  }
+  assert.equal((await route('查询测试进度', { ...ctx, tasks })).taskId, 'T003')
+})
+test('local clarifications stay local and model status downgrades retain their task scope', async () => {
+  const calls = []
+  const opts = {
+    neon: (data) => {
+      calls.push(data)
+      return { intent: 'status', reply: '仅核对进展' }
+    },
+  }
+  for (const msg of ['你好', '取消 T00099', '好的']) assert.equal((await route(msg, ctx, opts)).intent, 'clarify')
+  assert.equal(calls.length, 0)
+  for (const [msg, noWrite] of [['追问 T002 处理进度', false], ['查看 T002 进度', true]]) {
+    const decision = await route(msg, { ...ctx, noWrite }, opts)
+    assert.equal(decision.intent, 'status')
+    assert.equal(decision.taskId, 'T002')
+    assert.deepEqual(calls.at(-1).tasks.map((t) => t.id), ['T002'])
+  }
+})
+test('an independent reviewer or consultant never becomes a two-phase plan', async () => {
+  for (const text of [
+    '新开一个 Codex 的代码审查员，审查重构方案',
+    '启动一个 Codex 会话，请让它做代码评审',
+    'T001 新开一个军师，分析迁移风险',
+  ]) {
+    for (const opts of [{}, { neon: () => ({ intent: 'dispatch', reply: '', complex: true }) }]) {
+      const decision = await route(text, ctx, opts)
+      assert.equal(decision.intent, text.startsWith('T001') ? 'followup' : 'dispatch')
+      assert.equal(decision.complex, false)
+    }
+  }
+})
 test('escalate complex work to a planner, even with a shortcut request', async () => {
   for (const text of [
     '直接重构登录模块',

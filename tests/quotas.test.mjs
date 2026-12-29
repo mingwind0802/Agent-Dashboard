@@ -277,6 +277,34 @@ test('new statusline data uses the verified remote account, even when the two la
   assert.equal(decodePowerline({ ...sample, age: 600000 }, t), undefined)
   assert.equal(decodePowerline({ ...sample, age: -50 }, t), undefined)
 })
+test('new 5h-only samples overlay the original weekly window without extending its lifetime', async () => {
+  let t = now,
+    sample,
+    reads = 0
+  const d = deps()
+  const board = new QuotaBoard({
+    ...d,
+    clock: () => t,
+    readAgy: async (opt) => {
+      reads++
+      return d.readAgy(opt)
+    },
+    powerline: { poll() {}, get: () => sample },
+  })
+  await board.refresh()
+  t += 9000
+  sample = { at: t, groups: parseAgyUsage(usage([{ ...short, remaining_fraction: 0.32 }])) }
+  await board.refresh(true)
+  const row = board.snapshot().accounts[0]
+  assert.equal(row.remaining, 32)
+  assert.equal(row.weeklyRemaining, 72.4)
+  assert.equal(reads, 2)
+  t += 172000
+  sample.at = t
+  await board.refresh(true)
+  assert.equal(reads, 4)
+})
+
 test('statusline snapshots only include whitelisted windows and validated fields', async () => {
   const sample = {
     age: 0,
@@ -356,19 +384,44 @@ test('dispatch-only reads deduplicate, never start AGY and expire at 180s or win
   const [one, two] = await Promise.all([board.sharedCodex(), board.sharedCodex()])
   assert.equal(one.fiveHour.remaining, 6)
   assert.deepEqual(one, two)
-  t += 179999
+  t += 59999
+  assert.equal((await board.sharedCodex()).week.remaining, 1)
+  t++
   assert.deepEqual(await board.sharedCodex(), {
     status: 'ok',
-    week: { remaining: 1, resetAt: iso(4) },
+    week: { remaining: 2, resetAt: iso(3.5) },
     fiveHour: null,
   })
-  t++
+  t += 149999
   assert.equal((await board.sharedCodex()).week.remaining, 2)
-  t += 30000
+  t++
   assert.equal(await board.sharedCodex(), null)
   assert.equal(await board.sharedCodex(), null)
   assert.equal(reads, 3)
   assert.equal(logins, 0)
+})
+
+test('short-window reset refreshes both counters before dispatch, with 180s cache expiry otherwise', async () => {
+  let t = now,
+    reads = 0
+  const board = new QuotaBoard({
+    ...deps(),
+    clock: () => t,
+    readCodex: async () => ({
+      status: 'ok',
+      remaining: 80,
+      resetAt: iso(100),
+      fiveHour: ++reads === 1 ? { remaining: 2, resetAt: iso(1) } : { remaining: 0, resetAt: iso(90) },
+    }),
+  })
+  assert.equal((await board.sharedCodex()).fiveHour.remaining, 2)
+  t += 60000
+  const results = await Promise.all([board.sharedCodex(), board.sharedCodex()])
+  assert.ok(results.every((window) => window.fiveHour.remaining === 0))
+  assert.equal(reads, 2)
+  t += 180000
+  await board.sharedCodex()
+  assert.equal(reads, 3)
 })
 
 test('stale display, sign-out and failed or malformed reads do not inform dispatch', async () => {

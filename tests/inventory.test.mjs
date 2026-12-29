@@ -111,6 +111,33 @@ test('malformed identities cannot be used to fetch another pane', async () => {
   await assert.rejects(inventory.list(host), /终端列表/)
 })
 
+test('projects with one alias use the longest directory match and discard removed hosts and late errors', async () => {
+  const db = {
+    hosts: [
+      { ...host, id: 'one', path: '/repo' },
+      { ...host, id: 'two', path: '/srv/app' },
+      { ...host, id: 'three', path: '/srv/app/sub' },
+    ],
+  }
+  const request = Promise.withResolvers()
+  const fleet = new Fleet(db, { list: () => request.promise })
+  fleet.byHost.set(
+    host.alias,
+    ['/srv/app/sub/src', '/srv/app/sub2', '/srv/apple'].map((path) => ({ path })),
+  )
+  assert.deepEqual(
+    fleet.rows.map((row) => row.hostId),
+    ['three', 'two', 'one'],
+  )
+  fleet.errors.set(host.alias, 'offline')
+  const old = fleet.poll()
+  db.hosts = []
+  await fleet.poll()
+  request.reject(Error('late'))
+  await old
+  assert.equal(fleet.errors.size + fleet.byHost.size + fleet.pending.size, 0)
+})
+
 test('manual poll, host refresh and sessions bypass the cache and replace closed terminals immediately', async () => {
   const h = { ...host, id: 'one' }
   const { inventory, calls } = stub([command], [], [pane], [])
@@ -186,6 +213,7 @@ test(
     const scenario = String.raw`
 from types import SimpleNamespace
 import io, contextlib
+assert tool('antigravity-cli') == 'antigravity'
 PROCS = '/fake-procs'
 pts0=136 << 8
 # PID, command, parent, own SID and group, foreground process group, device.

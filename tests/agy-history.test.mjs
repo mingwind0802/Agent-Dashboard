@@ -128,6 +128,31 @@ assert not list(cli.glob('conversation_summaries.db-*'))
 `)
 })
 
+test('AGY reads live manager and subagent flags before summary WAL checkpoint', () => {
+  check(String.raw`
+conversation(a)
+conversation(b)
+db = sqlite3.connect(str(cli/'conversation_summaries.db'))
+try:
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('CREATE TABLE conversation_summaries(conversation_id,agent_name,parent_conversation_id)')
+    db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    before = rows()
+    db.executemany('INSERT INTO conversation_summaries VALUES (?,?,?)', [
+        (a, 'dispatch-manager', None), (b, 'worker', a)])
+    db.commit()
+    wal = cli/'conversation_summaries.db-wal'
+    size = wal.stat().st_size
+    out = rows()
+    assert out[a]['managerSession'] and out[b]['subagent']
+    assert all(before[cid]['revision'] != out[cid]['revision'] for cid in (a, b))
+    assert next(agy_index(a))['managerSession']
+    assert size > 0 and wal.stat().st_size == size
+finally:
+    db.close()
+`)
+})
+
 test('AGY detects WAL and transcript updates and handles empty, incomplete or removed logs', () => {
   check(String.raw`
 src = conversation(a)

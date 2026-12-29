@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import dashboard from '../package.json' with { type: 'json' }
 import { readCodexQuota } from '../lib/codex-quota.mjs'
 import { QuotaBoard } from '../lib/quotas.mjs'
 
@@ -79,6 +80,7 @@ test('Codex quota uses only stdio and four read-only RPCs, preferring the Codex 
     requests.map((r) => r.method),
     ['initialize', 'initialized', 'account/read', 'account/rateLimits/read', 'account/read'],
   )
+  assert.equal(requests[0].params.clientInfo.version, dashboard.version)
   for (const rpc of requests.filter((r) => r.method === 'account/read')) {
     assert.deepEqual(rpc.params, { refreshToken: false })
   }

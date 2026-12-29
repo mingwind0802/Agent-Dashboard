@@ -35,6 +35,8 @@ def scan(prefix, known, index, read):
                 if m.get('role') not in ('user', 'assistant') or not isinstance(m.get('text'), str) or not m['text'].strip():
                     continue
                 item = dict(role=m['role'], at=str(m.get('at') or ''), text=m['text'])
+                if m['role'] == 'user' and m.get('submission'):
+                    item['submission'] = m['submission']
                 if m['role'] == 'assistant' and m.get('phase') in ('commentary', 'final_answer', 'final'):
                     item['phase'] = m['phase']
                 safe['messages'].append(item)

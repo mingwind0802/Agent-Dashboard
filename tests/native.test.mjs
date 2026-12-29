@@ -7,6 +7,23 @@ import { existsSync } from 'node:fs'
 import { Native } from '../lib/native.mjs'
 
 const binary = fileURLToPath(new URL('../bin/agent-deck', import.meta.url))
+test('native upgrades reject non-session targets before starting the backend', async () => {
+  const native = new Native({})
+  const host = '127.0.0.1:1234'
+  for (const path of ['', '..', 'a/b', 'a\\b', 'a%2Fb', '%2E', 'a#fragment']) {
+    let response
+    await native.upgrade(
+      { url: '/ws/session/' + path, headers: { host, origin: 'http://' + host } },
+      {
+        end: (result) => {
+          response = result
+        },
+      },
+    )
+    assert.match(response, /^HTTP\/1\.1 403/, path)
+  }
+})
+
 const skip = process.platform !== 'win32' || !existsSync(binary) || process.env.AD_NATIVE_TEST !== '1'
 test(
   'WSL isolated native Deck UI, dispatch patches, SSE, WebSocket and CSRF',

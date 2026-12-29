@@ -393,6 +393,62 @@ test('the packaged extension protocol completes a background submission through 
   assert.equal(f.notices.length, 1)
 })
 
+test('polling cannot reissue or abort an in-flight grant, even when one terminal heartbeat is missed', async (t) => {
+  const { bridge, request, poll, target, payload } = fixture(t)
+  await request('poll', poll)
+  const { jobId } = await bridge.enqueue(payload)
+  const receipt = { ...target, jobId }
+  const probe = bridge.fleet.inventory.list
+  const entered = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  bridge.fleet.inventory.list = async (...args) => {
+    entered.resolve()
+    await resume.promise
+    return probe(...args)
+  }
+  const write = { ...receipt, phase: 'write' }
+  const grant = request('check', write)
+  await entered.promise
+  try {
+    assert.equal((await request('poll', poll)).jobs.length, 0)
+    assert.equal((await request('check', write)).ok, false)
+  } finally {
+    resume.resolve()
+  }
+  assert.ok((await grant).ok)
+  for (const phase of ['write', 'commit']) {
+    if (phase === 'commit') assert.ok((await request('check', { ...receipt, phase })).ok)
+    assert.equal((await request('poll', poll)).jobs.length, 0)
+    assert.equal((await request('poll', { ...poll, terminals: [] })).jobs.length, 0)
+    assert.equal(bridge.status().pending, 1)
+    assert.equal((await request('poll', poll)).jobs.length, 0)
+  }
+  assert.ok((await request('ack', { ...receipt, state: 'submitted' })).ok)
+  assert.equal(bridge.status().ready, 1)
+  assert.equal(bridge.status().pending, 0)
+})
+
+test('slow foreground probes have their own budget but a late commit request is refused', async (t) => {
+  const { bridge, poll, target, payload } = fixture(t)
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  bridge.poll(poll)
+  const { jobId } = await bridge.enqueue(payload)
+  const receipt = { ...target, jobId }
+  const probe = bridge.fleet.inventory.list
+  bridge.fleet.inventory.list = async (...args) => {
+    t.mock.timers.tick(16_000)
+    bridge.poll(poll)
+    return probe(...args)
+  }
+  for (const phase of ['write', 'commit']) assert.ok((await bridge.receipt('check', { ...receipt, phase })).ok)
+  assert.ok(transport.checkTimeout > 52_000)
+  await bridge.receipt('ack', { ...receipt, state: 'submitted' })
+  const next = { ...target, ...(await bridge.enqueue({ ...payload, text: '核对下一步' })) }
+  await bridge.receipt('check', { ...next, phase: 'write' })
+  t.mock.timers.tick(16_000)
+  await assert.rejects(bridge.receipt('check', { ...next, phase: 'commit' }))
+})
+
 test('interrupted input halts the submit phase and pauses this process without repeating text', async (t) => {
   const f = fixture(t)
   await f.request('poll', f.poll)
@@ -586,6 +642,7 @@ async function managed(t, opts = {}) {
     f.thread.revision = String(Number(f.thread.revision) + 1)
     history.ingest(f.origin, f.thread)
   }
+  input({ role: 'assistant', text: '上一轮已完成', ...(row.tool === 'codex' && { phase: 'final_answer' }) })
   const pending = async () => (await request('poll', poll)).jobs
   const deliver = async () => {
     const jobs = await pending()
@@ -606,6 +663,38 @@ async function managed(t, opts = {}) {
     input({ role: 'assistant', text: body + '\n' + job.text.match(/完成标记[\da-f]+$/)[0] })
   return { ...f, engine, db, state, start, input, deliver, done, pending }
 }
+
+for (const last of ['user', 'commentary']) {
+  test('first VS Code send waits for a reply after ' + last + ' and retries only on request', async (t) => {
+    const f = await managed(t)
+    f.input({ role: 'user', text: '另一个任务' })
+    if (last === 'commentary') f.input({ role: 'assistant', text: '正在核对', phase: last })
+    const task = await f.start()
+    assert.equal(task.status, 'dispatchBlocked')
+    assert.match(task.dispatchIssue.reason, /上一轮.*重试/)
+    assert.equal(f.state.baselines, 0)
+    assert.equal((await f.pending()).length, 0)
+    const key = task.dispatchIssue.key
+    f.input({ role: 'assistant', text: '处理完成', phase: 'final_answer' })
+    await f.engine.tick()
+    assert.equal((await f.pending()).length, 0)
+    await f.engine.retryTask(task, key)
+    await f.deliver()
+    assert.equal(f.state.baselines, 1)
+    assert.equal(f.db.tasks.length, 1)
+  })
+}
+
+test('a phase-only change to commentary invalidates queued VS Code input', async (t) => {
+  const f = await managed(t)
+  await f.start()
+  const [job] = await f.pending()
+  f.thread.messages.at(-1).phase = 'commentary'
+  f.input()
+  const grant = await f.request('check', { ...f.target, jobId: job.jobId, phase: 'write' })
+  assert.equal(grant.ok, false)
+  assert.equal((await f.pending()).length, 0)
+})
 
 test('verified VS Code delivery rejects progress, repairs on the exact original terminal and rechecks cumulative changes', async (t) => {
   for (const tool of ['codex', 'antigravity']) {
@@ -654,6 +743,26 @@ test('verified VS Code delivery rejects progress, repairs on the exact original 
     assert.equal(f.state.baselines, 2)
     assert.deepEqual(task.audit.requirements, ['补充边界测试'])
   }
+})
+
+test('long direct repair messages retain all locations and reserve space for the exact completion marker', async (t) => {
+  const f = await managed(t)
+  const task = await f.start()
+  const first = await f.deliver()
+  f.done(first)
+  const findings = Array.from({ length: 4 }, (_, n) => ({
+    file: 'app.js', line: n + 1, issue: '问题' + n + '需核查 x <= 0' + '字'.repeat(280), fix: '复测'.repeat(260),
+  }))
+  f.engine.flow.inspect = async () => ({ verdict: 'fail', findings, summary: '需要返工' })
+  await f.engine.tick()
+  const job = await f.deliver()
+  assert.ok(job.text.length <= 2000)
+  assert.match(job.text, /省略.*完成标记[0-9a-f]{24}$/)
+  for (const [i, finding] of findings.entries()) {
+    assert.ok(job.text.includes('app.js 第' + finding.line + '行'))
+    assert.ok(job.text.includes('问题' + i + '需核查 x 【小于等于】 0'))
+  }
+  assert.deepEqual(task.audit.rounds.at(-1).findings, findings)
 })
 
 test('direct turn checks reject a later user, lost window, unverified history and changed code before typing', async (t) => {
@@ -708,6 +817,23 @@ test('managed paste must pass a second live check on Enter, including repairs', 
     await f.engine.tick()
     assert.equal((await f.pending()).length, 0)
     assert.equal(f.bridge.rows()[0].bridgeReady, false)
+  }
+})
+
+test('only explicit terminal acknowledgement clears a held direct pause, without replay', async (t) => {
+  for (const checked of [false, true]) {
+    const f = await managed(t)
+    const task = await f.start()
+    const [job] = await f.pending()
+    const req = { ...f.target, jobId: job.jobId }
+    assert.ok((await f.request('check', { ...req, phase: 'write' })).ok)
+    assert.ok((await f.request('ack', { ...req, state: 'partial' })).ok)
+    assert.equal(f.bridge.rows()[0].bridgeReady, false)
+    f.engine.release(task, checked)
+    await f.engine.tick()
+    assert.equal(f.bridge.rows()[0].bridgeReady, checked)
+    assert.equal((await f.pending()).length, 0)
+    assert.throws(() => f.engine.release(task, true))
   }
 })
 

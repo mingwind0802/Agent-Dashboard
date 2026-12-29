@@ -184,6 +184,41 @@ test('a waiting session surfaces its question, but not the previous answer befor
   assert.equal(decorate([row])[0].progress, '尚未收到完整交付，请查看会话是否需要回复')
 })
 
+test('a matching request marker identifies this turn even when the worker clock lags or leads', (t) => {
+  const { db, live, decorate } = fixture(t)
+  const key = 'ab1234cdef56'
+  const row = live(1, [
+    { ...user, text: '私密目标，末行写 END-' + key },
+    assistant('本轮已运行测试'),
+  ])
+  const stage = { id: row.id, tool: row.tool, role: 'work', key, at: at(3) }
+  const event = { text: '等待回复', at: at(3) }
+  db.tasks.push(task({ stages: [stage], events: [event] }))
+  assert.equal(decorate([row])[0].progress, '本轮已运行测试')
+  stage.at = event.at = at(1)
+  stage.key = '444455556666'
+  assert.equal(decorate([row])[0].progress, '等待回复')
+})
+
+test('an existing VS Code conversation contributes only after the direct dispatch reaches its own turn', (t) => {
+  const { db, live, decorate } = fixture(t)
+  const key = 'ab1234cdef56ab1234cdef56'
+  const old = live(1, [user, assistant('旧回复')])
+  const work = task({ status: 'starting', vscodeDirect: true, direct: { target: old } })
+  db.tasks.push(work)
+  assert.match(decorate([old])[0].progress, /尚未投递/)
+  work.status = 'executing'
+  work.stages.push({ id: old.id, role: 'work', tool: old.tool, key, at: at(3) })
+  work.events = [{ text: '等待回复', at: at(3) }]
+  assert.equal(decorate([old])[0].progress, '等待回复')
+  const current = live(1, [
+    user, assistant('旧回复'),
+    { ...user, text: '# 项目经理转交 新目标 完成标记' + key },
+    assistant('已开始检查'),
+  ])
+  assert.equal(decorate([current])[0].progress, '已开始检查')
+})
+
 test('task decisions take priority; raw terminal snapshots and linked summaries never become progress', (t) => {
   const { db, history, live, decorate } = fixture(t)
   const row = live(1, [assistant('先前的工作')])

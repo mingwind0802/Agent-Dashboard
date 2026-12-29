@@ -137,9 +137,111 @@ assert not list(shared.glob('state_5.sqlite-*'))
 assert codex_read(row) == [
     dict(role='user',text='visible',at='2023-11-14T22:13:20.000Z'),
     dict(role='assistant',text='projected',at='2023-11-14T22:13:20.000Z')]
+strict, = codex_index(first)
+assert strict['_offset'] == strict['_size'] and strict['_db']
+assert [m['text'] for m in codex_read(strict)] == ['raw']
 message(file, 'assistant', 'new turn')
 new, = codex_index()
 assert [m['text'] for m in codex_read(new)] == ['raw', 'new turn']
+entry(file, 'session_meta', id=first, source='cli', thread_source='subagent')
+strict, = codex_index(first)
+codex_read(strict)
+assert strict['source'] == 'subagent'
+entry(file, 'session_meta', id=second, source='cli')
+strict, = codex_index(first)
+strict['_offset'] = strict['_size']
+try:
+    codex_read(strict)
+    assert False, 'an aligned projection must not mask changed session identity'
+except ValueError as error:
+    assert 'identity' in str(error)
+`)
+})
+
+test('Codex keeps rollout casing only for the same WSL drive directory and conversation', () => {
+  run(String.raw`
+from unittest.mock import patch
+indexed = '/mnt/d/demo project/work'
+original = '/mnt/d/Demo Project/work'
+file = rollout(first)
+def check(catalog=indexed, cwd=original, tid=first, same=True, directory=True, projected=False,
+          expected=None, meta_first=True):
+    file.write_bytes(b'')
+    if not meta_first:
+        entry(file, 'turn_context', cwd=cwd)
+    entry(file, 'session_meta', id=tid, cwd=cwd, source='cli')
+    message(file, 'assistant', 'raw', 'final_answer')
+    db = codex_sql.connect(str(primary/'state_5.sqlite'))
+    db.execute('CREATE TABLE IF NOT EXISTS threads(id PRIMARY KEY, cwd)')
+    db.execute('INSERT OR REPLACE INTO threads VALUES (?,?)', (first, catalog))
+    db.commit()
+    db.close()
+    if projected:
+        db = codex_sql.connect(str(primary/'thread_history_1.sqlite'))
+        db.execute('CREATE TABLE thread_history_projection_state(thread_id,next_rollout_byte_offset)')
+        db.execute('INSERT INTO thread_history_projection_state VALUES (?,?)', (first, file.stat().st_size))
+        db.execute('CREATE TABLE thread_items(thread_id,item_type,item_json,created_at_ms,rollout_ordinal)')
+        item = dict(type='agentMessage', phase='final_answer', text='projected')
+        db.execute('INSERT INTO thread_items VALUES (?,?,?,?,?)', (first, item['type'], json.dumps(item), 1700000000000, 0))
+        db.commit()
+        db.close()
+    def samefile(a, b):
+        assert {str(a), str(b)} == {catalog, cwd}
+        return same
+    for target in (None, first):
+        row, = codex_index(target)
+        assert row['path'] == catalog
+        with patch('os.path.samefile', side_effect=samefile), patch('os.path.isdir', return_value=directory):
+            if target and tid and tid != first:
+                try:
+                    codex_read(row, phases=True)
+                    assert False, 'strict reads must reject a changed conversation'
+                except ValueError as error:
+                    assert 'identity' in str(error)
+            else:
+                reply, = codex_read(row, phases=True)
+                assert reply['text'] == ('projected' if projected and not target else 'raw')
+                assert reply['phase'] == 'final_answer'
+        assert row['path'] == (expected or catalog), (target, row['path'], expected or catalog)
+
+check(expected=original)
+check(same=False)
+check(directory=False)
+check(tid=second)
+check(tid=None)
+check(meta_first=False)
+check(cwd='/mnt/d/another project/work')
+check(catalog='/home/test/demo', cwd='/home/test/Demo')
+check(catalog='/mnt/share/demo', cwd='/mnt/share/Demo')
+check(projected=True, expected=original)
+`)
+})
+
+test('Codex drains a full zstd output buffer at EOF and still rejects truncated frames', () => {
+  run(String.raw`
+import io
+class Decoder:
+    def ZSTD_createDStream(self): return 1
+    def ZSTD_initDStream(self, ctx): return 0
+    def ZSTD_freeDStream(self, ctx): pass
+    def ZSTD_isError(self, code): return 0
+    def ZSTD_decompressStream(self, ctx, output, source):
+        out, inp = output._obj, source._obj
+        if inp.pos < inp.size:
+            out.pos, inp.pos = out.size, inp.size
+            return 1
+        out.pos = 9
+        return self.remaining
+decoder = Decoder()
+codex_zstd_lib = lambda: decoder
+decoder.remaining = 0
+assert list(map(len, codex_blocks(io.BytesIO(b'data')))) == [131072, 9]
+decoder.remaining = 1
+try:
+    list(codex_blocks(io.BytesIO(b'data')))
+    assert False, 'a truncated frame must not be accepted'
+except ValueError as error:
+    assert 'incomplete' in str(error)
 `)
 })
 

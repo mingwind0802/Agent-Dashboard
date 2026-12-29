@@ -7,10 +7,35 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fresh } from '../lib/dispatch.mjs'
+import { saveState } from '../lib/state-file.mjs'
+import { readdirSync, renameSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 
 const app = fileURLToPath(new URL('../', import.meta.url))
 const work = basename(dirname(app)) === 'outputs' ? resolve(app, '../../work') : resolve('work')
 const address = '127.0.0.1'
+
+test('state writes retry sharing failures and preserve the last good file on failure', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ad-state-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'state.json')
+  saveState(file, { n: 1 })
+  let attempts = 0
+  saveState(file, { n: 2 }, (temp, target) => {
+    if (++attempts < 3) throw Object.assign(Error('locked'), { code: attempts === 1 ? 'EPERM' : 'EBUSY' })
+    renameSync(temp, target)
+  })
+  assert.equal(attempts, 3)
+  assert.throws(
+    () =>
+      saveState(file, { n: 3 }, () => {
+        throw Error('failed')
+      }),
+    /failed/,
+  )
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { n: 2 })
+  assert.deepEqual(readdirSync(root), ['state.json'])
+})
 
 async function freePort() {
   const probe = createServer()
@@ -238,6 +263,35 @@ test(
     await writeFile(store, JSON.stringify(initial))
     await launch()
     const key = (await readFile(join(data, 'local.key'), 'utf8')).trim()
+    // A secondary process must be able to reopen using only the same key.
+    const secondary = join(data, 'second')
+    await mkdir(secondary)
+    await writeFile(join(secondary, 'local.key'), key)
+    await writeFile(join(secondary, 'state.json'), 'unreadable as JSON')
+    const duplicate = spawn(
+      process.execPath,
+      [
+        '--permission',
+        '--allow-fs-read=' + app,
+        '--allow-fs-read=' + secondary,
+        '--allow-fs-write=' + secondary,
+        join(app, 'server.mjs'),
+        '--open',
+      ],
+      {
+        windowsHide: true,
+        timeout: 8000,
+        env: {
+          ...process.env,
+          NODE_OPTIONS: '',
+          AD_DISPATCH_QA: '1',
+          AD_DISPATCH_DATA: secondary,
+          AD_DISPATCH_TEST_PORT: String(port),
+        },
+      },
+    )
+    assert.equal((await once(duplicate, 'close'))[0], 0)
+    assert.deepEqual(readdirSync(secondary).sort(), ['local.key', 'state.json'])
     assert.ok(/^[a-f0-9]{64}$/.test(key))
     const page = await fetch(origin + '/dispatch/')
     assert.equal(page.status, 200)
@@ -438,7 +492,7 @@ test(
       { text: question, hostId: 'local', tool: 'codex', mode: 'auto' },
       { cookie },
     )
-    assert.equal(sent.status, 200)
+    assert.equal(sent.status, 200, sent.text)
     const after = await state()
     assert.equal(after.chatBusy, false)
     assert.deepEqual(

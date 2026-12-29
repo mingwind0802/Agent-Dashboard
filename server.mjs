@@ -1,7 +1,10 @@
 import http from 'node:http'
 import { randomBytes, createHmac } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync, realpathSync } from 'node:fs'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { saveState } from './lib/state-file.mjs'
 import { join, dirname, posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Deck, sshAliases } from './lib/deck.mjs'
@@ -36,15 +39,25 @@ const port = qa ? Number(process.env.AD_DISPATCH_TEST_PORT || 8765) : 8765,
   origin = 'http://127.0.0.1:' + port
 const bootFile = join(home, 'local.key'),
   store = join(home, 'state.json')
+// Acquire the listener before opening state, SQLite or the VS Code bridge.
+const server = http.createServer()
+try {
+  await once(server.listen(port, '127.0.0.1'), 'listening')
+} catch (error) {
+  if (error.code === 'EADDRINUSE' && process.argv.includes('--open') && (await reopen())) process.exit(0)
+  console.error('无法启动，检查端口 ' + port + ' 是否被占用。', error.message)
+  process.exit(1)
+}
 const key = existsSync(bootFile) ? readFileSync(bootFile, 'utf8').trim() : randomBytes(32).toString('hex')
 if (!/^[0-9a-f]{64}$/.test(key)) throw Error('本机密钥格式不正确')
 if (!existsSync(bootFile)) writeFileSync(bootFile, key, { mode: 0o600, flag: 'wx' })
 const cookie = 'ad_dispatch_sid=' + randomBytes(32).toString('hex')
 const tickets = new Map()
-const proof = (nonce) =>
-  createHmac('sha256', key)
+function proof(nonce, secret = key) {
+  return createHmac('sha256', secret)
     .update('dispatch:' + nonce)
     .digest('hex')
+}
 function openUI() {
   if (qa) return
   const ticket = randomBytes(32).toString('hex')
@@ -60,10 +73,7 @@ function openUI() {
   browser.unref()
 }
 const db = existsSync(store) ? JSON.parse(readFileSync(store, 'utf8')) : fresh()
-const save = () => {
-  writeFileSync(store + '.tmp', JSON.stringify(db), { mode: 0o600 })
-  renameSync(store + '.tmp', store)
-}
+const save = () => saveState(store, db)
 if (!qa) {
   // The single local manager is independent of the selected work environment.
   db.settings = {
@@ -283,6 +293,7 @@ const operations = {
     if (h.kind === 'wsl' || db.tasks.some((t) => t.hostId === h.id))
       throw Error('本机和含任务历史的主机需保留')
     db.hosts = db.hosts.filter((k) => k !== h)
+    fleet.prune()
     save()
   },
   managerCatalog: async () => {
@@ -363,7 +374,7 @@ const operations = {
     }
   },
   stop: (p) => engine.stop(engine.task(p.id)),
-  release: (p) => engine.release(engine.task(p.id)),
+  release: (p) => engine.release(engine.task(p.id), p.checkedTerminal),
   acceptDelivery: ({ id, key }) => engine.acceptDelivery(engine.task(id), key),
   reviewTest: (p) => {
     if (!p || typeof p !== 'object' || Array.isArray(p) || Object.keys(p).length)
@@ -513,7 +524,7 @@ async function body(req) {
   }
   return JSON.parse(s || '{}')
 }
-const server = http.createServer(async (req, res) => {
+server.on('request', async (req, res) => {
   const answer = (code, data) => {
     if (res.headersSent) return res.end()
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
@@ -596,24 +607,35 @@ server.on('upgrade', (req, socket, head) => {
     return socket.destroy()
   Promise.resolve(native.upgrade(req, socket, head)).catch(() => socket.destroy())
 })
-server.on('error', async (e) => {
-  if (e.code === 'EADDRINUSE' && process.argv.includes('--open')) {
+async function reopen() {
+  // A concurrent first launch may still be creating the local key.
+  for (let attempt = 0; attempt < 6; ++attempt) {
+    if (attempt) await delay(50)
+    let secret
+    try {
+      secret = readFileSync(bootFile, 'utf8').trim()
+    } catch (error) {
+      if (error.code === 'ENOENT') continue
+      return false
+    }
+    if (!/^[0-9a-f]{64}$/.test(secret)) continue
     try {
       const nonce = Date.now() + '-' + randomBytes(16).toString('hex')
       const r = await fetch(origin + '/dispatch/api/reopen', {
         method: 'POST',
         headers: { Origin: origin, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nonce, proof: proof(nonce) }),
+        body: JSON.stringify({ nonce, proof: proof(nonce, secret) }),
         redirect: 'error',
         signal: AbortSignal.timeout(2000),
       })
-      if (r.ok && (await r.json()).ok) return
-    } catch {}
+      return r.ok && (await r.json()).ok
+    } catch {
+      return false
+    }
   }
-  console.error('无法启动，检查端口 8765 是否被占用。', e.message)
-  process.exitCode = 1
-})
-server.listen(port, '127.0.0.1', () => {
+  return false
+}
+function startService() {
   remote.start().catch(() => console.error('远程入口未启动，请从本机设置核对。'))
   // A second --open process only reopens the existing dashboard. It must
   // never replace the live bridge's connection counts with an empty report.
@@ -674,7 +696,8 @@ server.listen(port, '127.0.0.1', () => {
     setInterval(() => fleet.poll().catch(console.error), 20000).unref()
   }
   setInterval(() => engine.tick().catch(console.error), 12000).unref()
-})
+}
+startService()
 function closeService() {
   remote.close()
   manager.close()

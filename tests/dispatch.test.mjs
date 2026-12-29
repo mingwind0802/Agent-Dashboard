@@ -128,6 +128,35 @@ test('explicit independent jobs keep the user goal and the read-only role on fol
   }
 })
 
+test('explicit read-only roles skip implementation planning even for a complex goal', async () => {
+  for (const [text, role] of [
+    ['新开一个 Codex 的代码审查员，评估重构方案', 'reviewer'],
+    ['新开一个 Codex 会话给我做代码审查，核对迁移风险', 'reviewer'],
+    ['开个 Codex 军师，分析迁移方案', 'consult'],
+  ]) {
+    const f = setup({
+      approval: true,
+      router: async () => ({
+        intent: 'dispatch',
+        hostId: 'remote1',
+        tool: 'codex',
+        complex: true,
+        plannerTool: 'codex',
+      }),
+    })
+    await f.chat(text, { mode: 'plan' })
+    const [task] = f.db.tasks
+    assert.equal(task?.workRole, role, text)
+    assert.equal(task.complex, false)
+    assert.equal(task.stages[0].role, 'work')
+    assert.match(f.launches[0].prompt, /本次只读，禁止修改文件/)
+    f.deliver(task, '已核对')
+    await f.dispatch.tick()
+    assert.equal(task.status, 'done')
+    assert.equal(f.launches.length, 1)
+  }
+})
+
 test('review a delivered task independently in its own directory, with no write to the original worker', async () => {
   const f = setup()
   await f.chat('用 AGY 修复订单列表')
@@ -602,6 +631,35 @@ test('old tasks inherit the approval setting only if their own approval flag is 
   }
 })
 
+test('automatic handoff retries a busy directory once free and does not block background ticks', async () => {
+  const f = setup()
+  await f.chat('重构导航模块')
+  const [task] = f.db.tasks
+  const gate = { hostId: task.hostId, path: task.path }
+  f.dispatch.swaps.set('temporary', { ...gate, busy: true })
+  f.deliver(task, '隔离样式')
+  await f.dispatch.tick()
+  assert.equal(f.launches.length, 1)
+  assert.equal(task.autoHandoff, task.stages[0].key)
+  assert.equal(task.status, 'queued')
+  f.dispatch.swaps.clear()
+  const launch = f.deck.launch
+  const ready = Promise.withResolvers()
+  f.deck.launch = async (...args) => {
+    await ready.promise
+    return launch(...args)
+  }
+  f.dispatch.background = true
+  await f.dispatch.tick()
+  assert.equal(task.status, 'starting')
+  assert.equal(task.autoHandoff, undefined)
+  await f.dispatch.tick()
+  ready.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(f.launches.length, 2)
+  assert.equal(task.status, 'executing')
+})
+
 test('planner and worker are separate sessions; parallel polls never replay a handoff', async () => {
   const f = setup()
   await f.chat('用 agy 重构登录模块')
@@ -731,6 +789,56 @@ test('an idle Codex task can complete via the terminal when transcript output la
   assert.equal(t.status, 'done')
   assert.equal(t.summary, '测试入口为 tests/')
   assert.ok(f.calls.includes('pane'))
+})
+
+test('alternate questions remain answerable over a noisy pane but a newer question cancels delivery', async () => {
+  for (const scenario of ['noise', 'footer', 'caught-up', 'changed']) {
+    const changed = scenario === 'changed'
+    const f = setup()
+    await f.chat('用 AGY 检查入口')
+    const [task] = f.db.tasks
+    const [stage] = task.stages
+    stage.at = new Date(Date.now() - 60000).toISOString()
+    const row = f.current()
+    Object.assign(row, { status: 'waiting', pane: '┃ AGY', output: ask(stage, '继续验证吗？') })
+    if (scenario === 'footer') row.pane = row.output + '\n╰─────╯'
+    await f.dispatch.tick()
+    await f.dispatch.tick()
+    assert.equal(decisionQuestion(task), '继续验证吗？')
+    const key = decisionKey(task)
+    if (changed) row.pane = ask(stage, '改用另一个方案吗？')
+    if (scenario === 'caught-up') row.pane = row.output
+    const attempt = f.dispatch.answer(task, key, '继续')
+    if (changed) await assert.rejects(attempt, /变化/)
+    else await attempt
+    assert.equal(f.sends.length, changed ? 0 : 1)
+  }
+})
+
+test('audited TUI reports use a final transcript for both collection and live repair checks', async () => {
+  for (const tool of ['antigravity', 'opencode']) {
+    for (const changed of [false, true]) {
+      const f = setup()
+      await f.chat('检查入口', { tool })
+      const [t] = f.db.tasks
+      const [s] = t.stages
+      assert.equal(s.tool, tool)
+      t.audit = { rounds: [], repairs: 0, base: {}, limit: 3 }
+      f.dispatch.flow = {
+        evidence: async () => ({ files: ['app.js'], version: 'r1' }),
+        inspect: async () => ({ verdict: 'fail', findings: [] }),
+        verify: async () => {
+          if (changed) f.current().output += '\n新的输入'
+        },
+      }
+      f.deliver(t, '已修改')
+      f.current().pane = f.current().output + '\n┃ Build · Local\n╹▀▀▀▀\nctrl+p commands'
+      await f.dispatch.tick()
+      assert.equal(t.status, changed ? 'reviewBlocked' : 'executing', tool)
+      assert.equal(f.sends.length, changed ? 0 : 1)
+      if (!changed) assert.equal(f.sends[0].id, s.id)
+    }
+  }
 })
 
 test('a planner clarification invalidates the prior handoff until a new complete response arrives', async () => {

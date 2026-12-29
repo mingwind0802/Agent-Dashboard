@@ -5,6 +5,7 @@ Only user text and visible assistant messages are exported. No CLI starts here.
 import ctypes as codex_ct
 import datetime as codex_dt
 import functools as codex_functools
+import hashlib as codex_hashlib
 import json
 import os
 import re
@@ -113,8 +114,10 @@ def codex_rollouts(base, seen, target=None):
 
 
 def codex_source(source, thread_source):
-    if thread_source in codex_reserved:
+    if thread_source in codex_reserved or source in codex_reserved:
         return 'internal'
+    if thread_source == 'subagent':
+        return 'subagent'
     if isinstance(source, str) and source in codex_safe_source:
         return source
     if isinstance(source, str) and source.startswith('{'):
@@ -122,7 +125,7 @@ def codex_source(source, thread_source):
             source = json.loads(source)
         except ValueError:
             return 'codex'
-    if thread_source == 'subagent' or isinstance(source, dict) and 'subagent' in source:
+    if isinstance(source, dict) and 'subagent' in source:
         return 'subagent'
     return 'codex'
 
@@ -182,7 +185,7 @@ def codex_catalog(base, known, projections, metadata, names, target=None):
                     continue
 
 
-def codex_index(target=None):
+def codex_index(target=None, checked=()):
     roots = list(codex_roots())
     seen, rows, names, projections, metadata = set(), {}, {}, {}, {}
     for base in roots:
@@ -206,9 +209,10 @@ def codex_index(target=None):
             'id': tid, 'path': path, 'title': title or 'Codex · ' + tid[:8],
             'updated': codex_iso(st.st_mtime), 'source': src, 'profile': profile,
             'archived': archived or flag,
-            'revision': 'c3:%d:%d:%d:%d' % (st.st_mtime_ns, st.st_size, offset, int(updated or 0)),
+            'revision': ('c3w:' if re.match(r'^/mnt/[a-z]/', path) else 'c3:') +
+                        '%d:%d:%d:%d' % (st.st_mtime_ns, st.st_size, offset, int(updated or 0)),
             '_file': file, '_offset': offset, '_db': db, '_size': st.st_size,
-            '_check': st if target else None
+            '_check': st if target or tid in checked else None
         }
 
 
@@ -232,6 +236,12 @@ def codex_add(out, role, text, at, phase=None):
     value = codex_clean(text)
     if value:
         item = {'role': role, 'text': value, 'at': codex_iso(at)}
+        # Preserve exact input equality across the two redaction passes.
+        # Never export the original secret-bearing message.
+        if role == 'user' and value.startswith('# 项目经理转交 '):
+            original = codex_visible(text)
+            if original != value:
+                item['submission'] = codex_hashlib.sha256(original.encode('utf8')).hexdigest()
         if role == 'assistant' and phase:
             item['phase'] = phase
         out.append(item)
@@ -300,13 +310,17 @@ def codex_blocks(f):
             if not n:
                 break
             inp = codex_Buffer(codex_ct.addressof(src), n, 0)
-            while inp.pos < n:
+            while True:
                 out = codex_Buffer(codex_ct.addressof(dst), size, 0)
                 last = z.ZSTD_decompressStream(ctx, codex_ct.byref(out), codex_ct.byref(inp))
                 if z.ZSTD_isError(last):
                     raise ValueError('invalid zstd frame')
                 if out.pos:
                     yield dst.raw[:out.pos]
+                # A full output buffer can leave decompressed data pending,
+                # even after consuming the last byte of input.
+                if inp.pos == n and (not last or out.pos < size):
+                    break
         if last:
             raise ValueError('incomplete zstd frame')
     finally:
@@ -332,8 +346,9 @@ def codex_lines(file):
             rest.extend(lines[0])
             if len(lines) == 1:
                 continue
-            yield bytes(rest)
-            yield from lines[1:-1]
+            yield bytes(rest) + b'\n'
+            for line in lines[1:-1]:
+                yield line + b'\n'
             rest = bytearray(lines[-1])
         if rest:
             yield bytes(rest)
@@ -343,7 +358,7 @@ def codex_raw(row):
     messages, events = [], []
     last_channel = None
     for raw in codex_lines(row['_file']):
-        if row.get('_check') and row['_file'].suffix != '.zst' and not raw.endswith(b'\n'):
+        if row.get('_check') and not raw.endswith(b'\n'):
             raise ValueError('incomplete rollout')
         # Ignore non-chat rows (including base64 images and long tool output)
         # before decoding large JSON payloads.
@@ -374,7 +389,7 @@ def codex_raw(row):
             source = codex_source(p.get('source'), p.get('thread_source'))
             if source == 'internal':
                 return []
-            if row.get('source') == 'codex':
+            if source == 'subagent' or row.get('source') == 'codex':
                 row['source'] = source
             if not row.get('path') and isinstance(p.get('cwd'), str):
                 row['path'] = p['cwd']
@@ -410,16 +425,47 @@ def codex_raw(row):
     return sorted(messages + extra, key=lambda m: m['at']) if extra else messages
 
 
+def codex_restore_drive_spelling(row):
+    # Some Codex builds fold the WSL drive path in threads.cwd. Keep strict
+    # path comparisons everywhere downstream. A case match alone is not
+    # proof, even on a mounted Windows drive with per-directory case flags.
+    indexed = row.get('path')
+    file = row['_file']
+    if not indexed or file.suffix != '.jsonl' or not re.match(r'^/mnt/[a-z]/', indexed):
+        return
+    try:
+        with file.open('rb') as stream:
+            line = stream.readline(1048576)
+        if not line.endswith(b'\n'):
+            return
+        meta = json.loads(line)
+        if not isinstance(meta, dict) or meta.get('type') != 'session_meta':
+            return
+        payload = meta.get('payload')
+        if not isinstance(payload, dict) or payload.get('id') != row['id']:
+            return
+        cwd = payload.get('cwd')
+        if (not isinstance(cwd, str) or cwd == indexed or len(cwd) > 2048
+                or not re.match(r'^/mnt/[a-z]/', cwd) or '..' in cwd.split('/')
+                or cwd.lower() != indexed.lower()):
+            return
+        if os.path.isdir(cwd) and os.path.samefile(indexed, cwd):
+            row['path'] = cwd
+    except (OSError, ValueError, RecursionError):
+        pass
+
+
 def codex_read(row, phases=False):
     messages = None
-    aligned = row.get('_offset', 0) == row.get('_size') if row.get('_check') else row.get('_offset', 0) >= row.get('_size', 0)
-    if row.get('_db') and (row['_file'].suffix == '.zst' or aligned):
+    # A matching byte offset cannot prove rollout identity or completeness.
+    if not row.get('_check') and row.get('_db') and (row['_file'].suffix == '.zst' or row['_offset'] >= row['_size']):
         try:
             messages = codex_projection(row)
         except (ValueError, KeyError, TypeError, codex_sql.Error, OSError):
             pass
     if not messages:
         messages = codex_raw(row)
+    codex_restore_drive_spelling(row)
     st = row.get('_check')
     if st:
         current = row['_file'].stat()

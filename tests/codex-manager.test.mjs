@@ -15,7 +15,7 @@ import {
   readFileSync,
   readdirSync,
 } from 'node:fs'
-import { CodexManager, codexCatalog } from '../lib/codex-manager.mjs'
+import { CodexManager, codexBinary, codexCatalog } from '../lib/codex-manager.mjs'
 
 const app = fileURLToPath(new URL('../', import.meta.url))
 const work = basename(dirname(app)) === 'outputs' ? resolve(app, '../../work') : resolve('work')
@@ -56,6 +56,7 @@ function fixture(t) {
     stderr: new PassThrough(),
     kill: () => {
       child.killed = true
+      queueMicrotask(() => child.emit('close', null))
     },
   })
   const calls = []
@@ -92,9 +93,9 @@ function fixture(t) {
   return { manager, opts, calls, child, emit, start, complete }
 }
 
-test('catalog exposes only choices from the local visible model cache', (t) => {
+test('catalog exposes only choices from the local visible model cache', async (t) => {
   const { opts } = fixture(t)
-  const c = codexCatalog(opts)
+  const c = await codexCatalog(opts)
   assert.equal(c.id, 'codex')
   assert.deepEqual(
     c.accounts.map((v) => [v.id, v.configured]),
@@ -171,7 +172,7 @@ test('Terra naming checks both local catalogs and never substitutes a different 
   await assert.rejects(worker.decide(null, { items }), /目录/)
   assert.equal(calls.length, 0)
   catalog('low')
-  assert.deepEqual(codexCatalog(opts).models.map((m) => m.id), [id])
+  assert.deepEqual((await codexCatalog(opts)).models.map((m) => m.id), [id])
   const pending = worker.decide(null, { items })
   const { args, options } = calls[0]
   assert.equal(args[args.indexOf('--model') + 1], model)
@@ -287,6 +288,33 @@ test('close aborts the manager child only, with no replay or raw error output', 
   assert.equal(calls.length, 1)
   assert.equal(JSON.stringify(manager.status).includes('sensitive'), false)
 })
+test('cancellation and timeout wait for a child to release its working directory', async (t) => {
+  for (const cancel of [true, false]) {
+    const { manager, child, calls, opts } = fixture(t)
+    const killed = once(child, 'killed')
+    child.kill = () => child.emit('killed')
+    if (!cancel) manager.timeout = 10
+    const pending = manager.decide(null, data)
+    if (cancel) manager.close()
+    await killed
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(readdirSync(calls[0].options.cwd).length, 3)
+    child.emit('close', null)
+    await assert.rejects(pending, cancel ? /关闭/ : /超时/)
+    assert.deepEqual(readdirSync(opts.home), [])
+  }
+})
+test('a broken Codex input pipe preserves login and quota diagnostics, never a success', async (t) => {
+  for (const [stderr, expected] of [['401 authentication', /登录/], ['429', /额度/], ['', /失败/]]) {
+    const { manager, child, start, complete } = fixture(t)
+    const pending = manager.decide(null, data)
+    child.stdin.emit('error', Error('EPIPE'))
+    child.stderr.write(stderr)
+    start()
+    complete(decision)
+    await assert.rejects(pending, expected)
+  }
+})
 test('nonempty global instructions block launch without changing the user profile', async (t) => {
   for (const name of ['AGENTS.md', 'AGENTS.override.md']) {
     const { opts, manager, calls } = fixture(t)
@@ -298,10 +326,11 @@ test('nonempty global instructions block launch without changing the user profil
     assert.equal(readFileSync(join(opts.root, 'auth.json'), 'utf8'), '{}')
   }
 })
+const exe = await codexBinary()
 test(
   'real Windows CLI with synthetic home sends a structured request with an empty tools list to a mock provider',
   {
-    skip: !new CodexManager().exe,
+    skip: !exe,
     timeout: 20000,
   },
   async (t) => {
@@ -344,7 +373,6 @@ test(
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     t.after(() => server.close())
-    const exe = new CodexManager().exe
     const launch = (file, args, options) => {
       const flags = [
         'model_provider="mock"',

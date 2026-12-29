@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import dashboard from '../package.json' with { type: 'json' }
 import { ASTRA, SOL } from '../lib/model-policy.mjs'
 import { codexWorkerEnvironment, workerQuota, workerQuotaCommand, workerQuotaReader, historyReader } from '../lib/worker-quota.mjs'
 import { codexPane, codexReview } from '../lib/deck-codex.mjs'
@@ -166,6 +167,7 @@ class FakeCLI:
         self.methods.append(method)
         if method=='initialized': return
         if method=='initialize':
+            assert rpc['params']['clientInfo']['version'] == ${JSON.stringify(dashboard.version)}
             result={}
         elif method=='account/read':
             assert rpc['params']=={'refreshToken':False}

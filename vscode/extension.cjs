@@ -172,7 +172,9 @@ function bridge(vscode, post = call, settle = wait) {
     const epoch = row.interaction
     const quiet = () => !inUse(row.term) && epoch === row.interaction
     let state = 'expired'
-    const eligible = () => current(row) && sameWindow(job) && C.matches(row, row.target, job)
+    const target = row.target
+    const eligible = () =>
+      current(row) && sameWindow(job) && C.sameTarget(row.target, target) && C.matches(row, target, job)
     const verify = async (phase) => {
       if (
         !eligible() ||
@@ -188,6 +190,7 @@ function bridge(vscode, post = call, settle = wait) {
         result.phase === phase &&
         result.jobId === job.jobId &&
         C.sameTarget(result, job) &&
+        (await processId(row.term)) === job.leaderPid &&
         Number.isSafeInteger(result.issued) &&
         Math.abs(Date.now() - result.issued) < 1500 &&
         eligible() &&
@@ -241,6 +244,9 @@ function bridge(vscode, post = call, settle = wait) {
         if (cwd?.scheme && !remotePath && C.authority(cwd) !== env.alias) return
         const row = rowFor(term)
         const pid = await processId(term)
+        // Do not announce a live transfer as closed on a missed heartbeat.
+        // Each grant still requires its own successful, current PID probe.
+        if (!pid && current(row) && row.inFlight) throw Error('进程号暂不可用')
         if (!pid || !current(row)) return
         if (row.leaderPid && row.leaderPid !== pid) {
           retire(term)
@@ -295,7 +301,7 @@ function bridge(vscode, post = call, settle = wait) {
     currentPoll = poll()
       .catch(() => {
         connected = false
-        for (const row of rows.values()) row.target = undefined
+        for (const row of rows.values()) if (!row.inFlight) row.target = undefined
       })
       .finally(() => {
         currentPoll = null
@@ -309,7 +315,7 @@ function bridge(vscode, post = call, settle = wait) {
     await sync()
     const row = rows.get(term),
       target = row?.target
-    if (!current(row) || !target || row.blocked || row.conflict || term !== win.activeTerminal) {
+    if (!connected || !current(row) || !target || row.blocked || row.conflict || term !== win.activeTerminal) {
       await win.showWarningMessage('请先选中运行中的 AI 终端，确认调度台已核对前台程序和会话身份。')
       return
     }

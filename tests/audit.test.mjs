@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Dispatch, fresh } from '../lib/dispatch.mjs'
 import { deliveryKey } from '../lib/delivery.mjs'
-import { ReviewFlow, parseReview, reviewPrompt } from '../lib/review-flow.mjs'
+import { ReviewFlow, parseReview, reviewPrompt, requiresDeepReview } from '../lib/review-flow.mjs'
 import { selectModel, requestedModel, ASTRA, SOL } from '../lib/model-policy.mjs'
 import { attentionFor } from '../lib/attention.mjs'
 import { reviewError } from '../lib/deepseek.mjs'
@@ -130,6 +130,45 @@ test('a normal review rejects, repairs only in the originating worker and verifi
   await f.engine.acceptDelivery(t, deliveryKey(t))
   assert.ok(t.acceptedAt)
   assert.equal(f.sends.length, 1)
+})
+
+test('risky calls and atomic operations trigger deeper review on added and removed lines', () => {
+  const deep = (diff) => requiresDeepReview({ stages: [] }, { files: ['app.js'], diff })
+  for (const row of [
+    '+eval("value")',
+    "-execFile('/bin/sh', args)",
+    '+eval ( value )',
+    '-atomic_load(ptr)',
+    '+atomic_store_explicit(ptr)',
+    '+obj.execFile( arg )',
+  ])
+    assert.ok(deep(row), row)
+  for (const row of ['+evaluate(value)', '+function myexecFile() {}', ' atomic_store(ptr)'])
+    assert.equal(deep(row), false, row)
+})
+
+test('file-level findings require a real mode-only or empty-file diff, never a line in a content patch', () => {
+  const header = 'diff --git a/app.js b/app.js\n'
+  const find = (body, line = 0) =>
+    parseReview(
+      JSON.stringify({
+        verdict: 'fail',
+        version: 'v',
+        summary: '检查文件',
+        findings: [{ file: 'app.js', line, issue: '文件不符合预期', fix: '检查变更' }],
+      }),
+      { files: ['app.js'], version: 'v', diff: header + body },
+    )
+  for (const body of [
+    'old mode 100644\nnew mode 100755\n',
+    'new file mode 100644\n',
+    'deleted file mode 100755\n',
+  ]) {
+    assert.equal(find(body).findings[0].line, 0)
+    assert.throws(() => find(body, 1))
+  }
+  assert.throws(() => find('new file mode 100644\n@@ -0,0 +1 @@\n+content\n'))
+  assert.throws(() => find(''))
 })
 
 test('high risk code is reviewed by an independent target Astra process, no DeepSeek fallback', async () => {
@@ -289,6 +328,35 @@ test('review cycles stop at three repairs or an unchanged rejected diff', async 
     assert.equal(f.sends.length, unchanged ? 1 : 3)
     await f.engine.tick()
     assert.equal(f.sends.length, unchanged ? 1 : 3)
+  }
+})
+
+test('retrying a blocked repair rechecks the version and session without buying a second verdict', async () => {
+  for (const code of ['LIMIT', 'QUOTA', 'SESSION', 'STALE']) {
+    const f = fixture()
+    const t = await f.start()
+    f.state.verdict = 'fail'
+    if (code === 'LIMIT' || code === 'STALE') t.audit.limit = 0
+    if (code === 'QUOTA') f.state.percent = 0
+    if (code === 'SESSION') {
+      const compare = f.flow.inspect.bind(f.flow)
+      f.flow.inspect = async (...args) => {
+        const result = await compare(...args)
+        f.sessions.get('s1').status = 'running'
+        return result
+      }
+    }
+    await f.complete(t)
+    assert.equal(t.audit.code, code === 'STALE' ? 'LIMIT' : code)
+    assert.equal(f.sends.length, 0)
+    f.state.percent = 90
+    f.sessions.get('s1').status = 'idle'
+    if (code === 'STALE') f.state.version = 'r2'
+    await f.engine.retryTask(t, t.audit.key, true)
+    assert.equal(f.reviews.length, 1, code)
+    assert.equal(t.audit.rounds.length, 1, code)
+    assert.equal(f.sends.length, code === 'STALE' ? 0 : 1, code)
+    if (code === 'STALE') assert.equal(t.audit.code, 'STALE')
   }
 })
 

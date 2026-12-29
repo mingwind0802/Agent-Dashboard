@@ -210,6 +210,30 @@ test('explicit group names and notes survive and are never passed to the naming 
   assert.ok(!reads.includes('H2'))
 })
 
+test('a linked watcher names its verified conversation once without sending the copied title as a goal', async () => {
+  const terminals = [row(1, { source: 'tmux', tmuxName: 'agentdeck_work_1' })]
+  const { db, names, reads, calls, poll } = fixture(terminals)
+  db.tasks.push({
+    id: 'T001',
+    hostId: 'a',
+    status: 'observing',
+    linked: true,
+    goal: '关联时复制的终端标题',
+    title: '关联时复制的终端标题',
+    stages: [{ id: 's1', tool: 'antigravity', role: 'watch', tmuxName: 'agentdeck_work_1' }],
+  })
+  poll()
+  await names.pending
+  const [node] = poll().nodes
+  assert.equal(node.title, '修正发票排版')
+  assert.equal(node.terminals[0].title, '核对发票布局')
+  assert.deepEqual(reads, ['H1'])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].length, 1)
+  assert.equal(calls[0][0].goal, undefined)
+  assert.equal(calls[0][0].title, terminals[0].historyTitle)
+})
+
 test('a tracked task title and its live session translation use separate inputs and cache entries', async () => {
   const terminals = [row(1, { source: 'tmux', tmuxName: 'agentdeck_work_1' })]
   const { db, manager, names, reads, poll } = fixture(terminals)

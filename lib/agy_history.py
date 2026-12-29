@@ -48,8 +48,12 @@ def _agy_summaries(root, target=None):
     source = root / "conversation_summaries.db"
     if source.is_file() and not source.is_symlink():
         try:
-            # Do not open, checkpoint or create WAL/shm files in live workspaces.
-            db = agy_sql.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)
+            # Read committed live metadata without creating WAL sidecars
+            # in closed workspaces. Match the read-only Codex reader.
+            sidecars = [source.with_name(source.name + suffix) for suffix in ("-wal", "-shm")]
+            live = all(f.is_file() and not f.is_symlink() for f in sidecars)
+            flags = "?mode=ro" if live else "?mode=ro&immutable=1"
+            db = agy_sql.connect(source.as_uri() + flags, uri=True, timeout=1.5)
             try:
                 db.execute("PRAGMA query_only=ON")
                 db.execute("PRAGMA trusted_schema=OFF")
@@ -78,6 +82,8 @@ def _agy_summaries(root, target=None):
             finally:
                 db.close()
         except (OSError, agy_sql.Error, ValueError):
+            if target:
+                raise
             # Summary storage is optional. Never attempt to unpack private blobs.
             pass
     return names
@@ -206,7 +212,8 @@ def agy_index(target=None):
                     "title": " ".join(title.split())[:180] or "AGY · " + cid[:8],
                     "path": cwd,
                     "updated": _agy_iso(max(s.st_mtime for s in stats)),
-                    "revision": "agy2:" + ":".join(revisions) + ":" + str(changed),
+                    "revision": "agy2:" + ":".join(revisions) + ":" + str(changed)
+                                + (":manager" if manager else ":child" if child else ""),
                     "profile": profile,
                     "_log": log,
                     "_check": stats[1] if target and log else None,

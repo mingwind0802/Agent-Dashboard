@@ -58,10 +58,11 @@ test('powerline skips invalid and disabled buckets and drops unbounded reset tim
 // stop reading as soon as an object parses, even when the writer keeps stdin open.
 const formatter = String.raw`
   const stream = process.stdin, chunks = []
+  if (process.env.STRING_INPUT) stream.setEncoding('utf8')
   if (stream.readableFlowing || stream.listenerCount('data')) throw Error('early reader')
   stream.on('data', chunk => {
-    if (!Buffer.isBuffer(chunk)) throw Error('changed input encoding')
-    chunks.push(chunk)
+    if (Buffer.isBuffer(chunk) === !!process.env.STRING_INPUT) throw Error('changed input encoding')
+    chunks.push(Buffer.from(chunk))
     process.stdout.write(chunk)
     try { JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '').trim()) }
     catch { return }
@@ -122,6 +123,7 @@ function fixture(t) {
         HOME: opts.home ?? root,
         AGY_LAUNCHER_HOME: opts.launcher ?? root,
         FIXTURE_DIR: dir,
+        STRING_INPUT: opts.encoded ? '1' : '',
         OWNER: opts.owner ?? 'private',
       },
     })
@@ -188,6 +190,13 @@ test('preload keeps split BOM, UTF-8, stdout and open-pipe behavior intact and s
     buckets: { 'gemini-5h': { remaining_fraction: 0.625, reset_time: new Date(at + 60000).toISOString() } },
   })
   assert.doesNotMatch(raw, /synthetic|discard|conversation|details|unknown/)
+})
+
+test('formatter can select UTF-8 string input before attaching its reader', async (t) => {
+  const { render, dir } = fixture(t)
+  await render(payload(0.65), { encoded: true })
+  const data = JSON.parse(readFileSync(join(dir, 'default.json')))
+  assert.equal(data.buckets['gemini-5h'].remaining_fraction, 0.65)
 })
 
 test('default and alternate quota files stay separate and unknown homes cannot overwrite either', async (t) => {

@@ -3,12 +3,12 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, unlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { PassThrough } from 'node:stream'
-import { HistoryStore } from '../lib/history.mjs'
+import { HistoryStore, submissionHash } from '../lib/history.mjs'
 import { turnInstruction, readTurn } from '../lib/vscode-turn.mjs'
 import core from '../vscode/core.cjs'
 
@@ -177,6 +177,57 @@ test('a fresh Codex read checks only this rollout, keeps phases, and rejects sta
   await assert.rejects(history.syncTurn(origin, 'antigravity', watch.conversationId))
   db.hosts.length = 0
   await assert.rejects(refresh(), /来源/)
+})
+
+test('Codex can match a redacted transfer without accepting different values behind the same masks', async (t) => {
+  const { home, history, watch, read } = fixture(t, { legacy: true })
+  const file = join(home, '.codex', 'sessions', watch.conversationId + '.jsonl')
+  const event = (type, message) => ({ type: 'event_msg', payload: { type, message } })
+  const input = '# 项目经理转交 检查 api_key: test1234 password: empty Bearer abc' + turnInstruction(key)
+  const load = async (line) => {
+    writeLines(file, [
+      event('user_message', '此前的任务'),
+      event('user_message', line),
+      event('agent_message', '完成\n' + close),
+    ])
+    await history.syncTurn(origin, 'codex', watch.conversationId)
+    return read({ text: undefined, submission: submissionHash(input) })
+  }
+  assert.equal((await load(input)).state, 'final')
+  const masked = history.read({ ref: watch.ref }).messages[1]
+  assert.match(masked.text, /\[redacted\]/)
+  assert.doesNotMatch(JSON.stringify(masked), /test1234|empty|abc|submission/)
+  assert.equal((await load(input.replace('test1234', 'test4321'))).state, 'changed')
+  assert.equal(history.read({ ref: watch.ref }).messages[1].text, masked.text)
+})
+
+test('bulk refresh keeps rollout numbering for active direct turns even with an aligned projection', async (t) => {
+  const { home, history, watch, read, db } = fixture(t)
+  const file = join(home, '.codex', 'sessions', watch.conversationId + '.jsonl')
+  const event = (type, message) => ({ type: 'event_msg', payload: { type, message } })
+  const first = event('user_message', '此前的任务')
+  writeLines(file, [first])
+  await history.syncTurn(origin, 'codex', watch.conversationId)
+  db.tasks = [{
+    vscodeDirect: true,
+    status: 'executing',
+    direct: { target: { hostKind: 'ssh', alias: 'example', tool: 'codex', conversationId: watch.conversationId } },
+  }]
+  writeLines(file, [first, event('user_message', text), event('agent_message', '完成\n' + close)])
+  const projected = new DatabaseSync(join(home, '.codex', 'thread_history_1.sqlite'))
+  try {
+    projected.exec('CREATE TABLE thread_history_projection_state(thread_id,next_rollout_byte_offset)')
+    projected.exec('CREATE TABLE thread_items(thread_id,item_type,item_json,created_at_ms,rollout_ordinal)')
+    projected.prepare('INSERT INTO thread_history_projection_state VALUES (?,?)')
+      .run(watch.conversationId, statSync(file).size)
+    projected.prepare('INSERT INTO thread_items VALUES (?,?,?,?,?)').run(
+      watch.conversationId, 'userMessage', JSON.stringify({ type: 'userMessage', content: '不同的分组' }), 0, 1,
+    )
+  } finally {
+    projected.close()
+  }
+  assert.equal((await history.sync(origin, ['codex']))[0].updated, 1)
+  assert.equal(read().state, 'final')
 })
 
 test('a bulk snapshot delayed in transit cannot undo a later direct check', async (t) => {
